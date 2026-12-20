@@ -74,6 +74,27 @@ public class LibraryStorage: PlayableFileCachable {
   ]
   private let log = OSLog(subsystem: "fmusic", category: "LibraryStorage")
   private var context: NSManagedObjectContext
+  private var afterCommit: [() throws -> Void] = []
+
+  func onCommit(_ action: @escaping () throws -> Void) { afterCommit.append(action) }
+
+  func commitCacheChanges() throws {
+    do {
+      try Task.checkCancellation()
+      if context.hasChanges { try context.save() }
+    } catch {
+      afterCommit.removeAll()
+      throw error
+    }
+    let committed = afterCommit
+    afterCommit.removeAll()
+    var firstFailure: Error?
+    for action in committed {
+      do { try action() } catch { if firstFailure == nil { firstFailure = error } }
+    }
+    if let firstFailure { throw firstFailure }
+  }
+
   private let fileManager = CacheFileManager.shared
 
   public init(context: NSManagedObjectContext) {
@@ -163,30 +184,9 @@ public class LibraryStorage: PlayableFileCachable {
   func resolveSongsDuplicates(account: Account, duplicates: [LibraryDuplicateInfo]) {
     guard !duplicates.isEmpty else { return }
     let duplicateIds = Set(duplicates.compactMap { $0.id })
-    let songDuplicatesList = getSongsDictList(account: account, ids: duplicateIds)
-
-    for songDuplicates in songDuplicatesList {
-      var duplicateList = songDuplicates.value
-      let lead = duplicateList.removeFirst()
-      os_log(
-        "Duplicated Song (count %i) (id: %s): %s",
-        log: log,
-        type: .info,
-        songDuplicates.value.count,
-        songDuplicates.key,
-        lead.displayString
-      )
-      for song in duplicateList {
-        song.managedObject.passOwnership(to: lead.managedObject)
-        if let embeddedArtwork = song.managedObject.embeddedArtwork {
-          context.delete(embeddedArtwork)
-        }
-        if let download = song.managedObject.download {
-          context.delete(download)
-        }
-        context.delete(song.managedObject)
-      }
-    }
+    FileSourceLibraryWriter.mergeDuplicateRows(
+      getSongs(account: account, ids: duplicateIds), library: self
+    )
   }
 
   func resolvePodcastEpisodesDuplicates(account: Account, duplicates: [LibraryDuplicateInfo]) {
@@ -443,6 +443,14 @@ public class LibraryStorage: PlayableFileCachable {
     return (try? context.count(for: request)) ?? 0
   }
 
+  public func offlineCount(for account: Account) -> Int {
+    let request: NSFetchRequest<SongMO> = SongMO.fetchRequest()
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account), NSPredicate(format: "relFilePath CONTAINS %@", "/offline/")
+    ])
+    return (try? context.count(for: request)) ?? 0
+  }
+
   public func getCachedSongCount(for account: Account) -> Int {
     let request: NSFetchRequest<SongMO> = SongMO.fetchRequest()
     request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
@@ -559,7 +567,7 @@ public class LibraryStorage: PlayableFileCachable {
   }
 
   func createArtist(account: Account) -> Artist {
-    let artistMO = ArtistMO(context: context)
+    let artistMO = NSEntityDescription.insertNewObject(forEntityName: "Artist", into: context) as! ArtistMO
     artistMO.account = account.managedObject
     return Artist(managedObject: artistMO)
   }
@@ -569,7 +577,7 @@ public class LibraryStorage: PlayableFileCachable {
   }
 
   func createAlbum(account: Account) -> Album {
-    let albumMO = AlbumMO(context: context)
+    let albumMO = NSEntityDescription.insertNewObject(forEntityName: "Album", into: context) as! AlbumMO
     albumMO.account = account.managedObject
     return Album(managedObject: albumMO)
   }
@@ -605,7 +613,7 @@ public class LibraryStorage: PlayableFileCachable {
   }
 
   func createSong(account: Account) -> Song {
-    let songMO = SongMO(context: context)
+    let songMO = NSEntityDescription.insertNewObject(forEntityName: "Song", into: context) as! SongMO
     songMO.account = account.managedObject
     return Song(managedObject: songMO)
   }
@@ -642,6 +650,17 @@ public class LibraryStorage: PlayableFileCachable {
     return UserStatistics(managedObject: userStatistics, library: self)
   }
 
+  /// Used inside AsyncCoreDataAccessWrapper, which runs the file operation only after save.
+  public func scheduleCacheRemoval(of playable: AbstractPlayable, files: CacheFileManager = .shared) throws {
+    guard let owner = playable.account?.info, let path = playable.relFilePath else { return }
+    guard let file = files.getAbsolutefmusicPath(relFilePath: path, account: owner)
+    else { throw CocoaError(.fileWriteNoPermission) }
+    if let ticket = CacheRemoval(file: file, relative: path.path) {
+      onCommit { try files.removeIfUnchanged(file, ticket: ticket, for: owner) }
+    }
+    deleteCacheFinalStep(playable: playable)
+  }
+
   public func deleteCache(ofPlayable playable: AbstractPlayable) {
     if let account = playable.account,
        let relFilePath = playable.relFilePath,
@@ -657,6 +676,7 @@ public class LibraryStorage: PlayableFileCachable {
           playable.displayString,
           absFilePath.path
         )
+        return
       }
     }
     deleteCacheFinalStep(playable: playable)
@@ -683,9 +703,78 @@ public class LibraryStorage: PlayableFileCachable {
     }
   }
 
+  /// Remove only references to files actually deleted for this account.
+  func clearRemovedCachePaths(_ paths: Set<String>, for account: Account) throws {
+    let all = Array(paths)
+    for offset in stride(from: 0, to: all.count, by: 400) {
+      let batch = Array(all[offset ..< min(offset + 400, all.count)])
+      func matching<T: NSManagedObject>(_ request: NSFetchRequest<T>, _ key: String = "relFilePath") throws -> [T] {
+        request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+          getFetchPredicate(forAccount: account), NSPredicate(format: "%K IN %@", key, batch)
+        ])
+        return try context.fetch(request)
+      }
+      for item in try matching(AbstractPlayableMO.fetchRequest()) {
+        deleteCacheFinalStep(playable: AbstractPlayable(managedObject: item))
+      }
+      for song in try matching(SongMO.fetchRequest(), "lyricsRelFilePath") {
+        song.lyricsRelFilePath = nil
+      }
+      for artwork in try matching(ArtworkMO.fetchRequest()) {
+        artwork.relFilePath = nil
+        artwork.status = ImageStatus.NotChecked.rawValue
+      }
+      for embedded in try matching(EmbeddedArtworkMO.fetchRequest()) {
+        embedded.relFilePath = nil
+      }
+    }
+  }
+
+  func pendingDownloadPaths(for account: Account) throws -> Set<String> {
+    let request: NSFetchRequest<DownloadMO> = DownloadMO.fetchRequest()
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account),
+      NSPredicate(format: "finishDate == nil AND errorDate == nil")
+    ])
+    return Set(try context.fetch(request).compactMap { $0.playable?.relFilePath ?? $0.artwork?.relFilePath })
+  }
+
+  @discardableResult
+  func repairMissingFile(_ playable: AbstractPlayable, files: CacheFileManager) -> Bool {
+    guard let path = playable.relFilePath, let url = files.getAbsolutefmusicPath(relFilePath: path)
+    else { return false }
+    if let download = playable.playableManagedObject.download,
+       download.finishDate == nil && download.errorDate == nil { return false }
+    do {
+      // A local source may be unmounted. Preserve its symbolic link.
+      _ = try FileManager.default.attributesOfItem(atPath: url.path)
+    } catch CocoaError.fileReadNoSuchFile {
+      deleteCacheFinalStep(playable: playable)
+      return true
+    } catch { return false }
+    return false
+  }
+
+  func repairMissingAudio(for account: Account, files: CacheFileManager) throws -> Int {
+    let request: NSFetchRequest<AbstractPlayableMO> = AbstractPlayableMO.fetchRequest()
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account), NSPredicate(format: "relFilePath != nil")
+    ])
+    request.fetchBatchSize = 200
+    var count = 0
+    for item in try context.fetch(request) {
+      let playable = AbstractPlayable(managedObject: item)
+      // A missing pinned copy still represents user intent. Keep it available for re-download.
+      guard !playable.isSavedOffline, !playable.id.hasPrefix("local_song_"),
+            !playable.id.hasPrefix("opened_song_") else { continue }
+      if repairMissingFile(playable, files: files) { count += 1 }
+    }
+    return count
+  }
+
   public func deletePlayableCachePaths(for account: Account) {
     let songs = getCachedSongs(for: account)
-    songs.forEach {
+    songs.filter { !$0.isSavedOffline }.forEach {
       deleteCacheFinalStep(playable: $0)
     }
     let episodes = getCachedPodcastEpisodes(for: account)
@@ -940,6 +1029,11 @@ public class LibraryStorage: PlayableFileCachable {
     NSPredicate(format: "genre == %@", genre.managedObject.objectID)
   }
 
+  func songCreditPredicate(_ artist: Artist) -> NSPredicate {
+    NSPredicate(format: "artist == %@ OR ANY performers == %@", artist.managedObject.objectID,
+                artist.managedObject.objectID)
+  }
+
   func getFetchPredicate(forArtist artist: Artist) -> NSPredicate {
     NSPredicate(format: "artist == %@", artist.managedObject.objectID)
   }
@@ -999,7 +1093,7 @@ public class LibraryStorage: PlayableFileCachable {
 
   func getFetchPredicate(onlyCachedArtists: Bool) -> NSPredicate {
     if onlyCachedArtists {
-      return NSPredicate(format: "SUBQUERY(songs, $song, $song.relFilePath != nil) .@count > 0")
+      return NSPredicate(format: "ANY creditedSongs.relFilePath != nil OR ANY songs.relFilePath != nil")
     } else {
       return NSPredicate(value: true)
     }
@@ -1423,6 +1517,10 @@ public class LibraryStorage: PlayableFileCachable {
     whichContainsSongsWithArtist artist: Artist
   )
     -> Int {
+    if let credits = artist.managedObject.creditedSongs, !credits.isEmpty {
+      guard artist.managedObject.account == account.managedObject else { return 0 }
+      return Set(credits.compactMap(\.album)).count
+    }
     let artistMO = artist.managedObject
     var albumIDs = Set(artistMO.objectIDs(forRelationshipNamed: #keyPath(ArtistMO.albums)))
     // albums of other artists (e.g. compilations) that contain songs of the artist
@@ -1619,10 +1717,7 @@ public class LibraryStorage: PlayableFileCachable {
       getFetchPredicate(forAccount: account),
       SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
       getFetchPredicate(onlyCachedSongs: onlyCached),
-      NSCompoundPredicate(orPredicateWithSubpredicates: [
-        getFetchPredicate(forArtist: artist),
-        getFetchPredicate(forSongsOfArtistWithCommonAlbum: artist),
-      ]),
+      songCreditPredicate(artist),
     ])
     let foundSongs = try? context.fetch(fetchRequest)
     let songs = foundSongs?.compactMap { Song(managedObject: $0) }
@@ -1664,6 +1759,10 @@ public class LibraryStorage: PlayableFileCachable {
     whichContainsSongsWithArtist artist: Artist
   )
     -> Int {
+    if let credits = artist.managedObject.creditedSongs, !credits.isEmpty {
+      guard artist.managedObject.account == account.managedObject else { return 0 }
+      return credits.count
+    }
     let artistMO = artist.managedObject
     var songIDs = Set(artistMO.objectIDs(forRelationshipNamed: #keyPath(ArtistMO.songs)))
     // songs of other artists on the artist's albums
@@ -2301,6 +2400,72 @@ public class LibraryStorage: PlayableFileCachable {
     return predicate
   }
 
+  public func checkLibrary(for account: Account) throws -> LibraryHealth {
+    let request = SongMO.identifierSortedFetchRequest
+    request.predicate = getFetchPredicate(forAccount: account)
+    request.fetchBatchSize = 250
+    let songs = try context.fetch(request).map { Song(managedObject: $0) }
+    try Task.checkCancellation()
+    return try LibraryHealth(songs: songs, info: account.info, files: .shared, report: WebDAVReport.latest(account.info))
+  }
+
+  public func songVersionGroups(for account: Account) -> [SongVersionGroup] {
+    SongVersionGroup.find(getSongs(for: account), account: account.info)
+  }
+
+  /// Revalidate only the previously selected versions. Missing or retagged files
+  /// must never cause the last playable copy to disappear.
+  public func preferredSongGroups(for account: Account) throws -> [NSManagedObjectID: SongVersionGroup] {
+    let decisions = SongVersionGroup.decisions(account.info).filter { $0.value.preferred != nil }
+    let ids = Set(decisions.values.flatMap(\.members))
+    guard !ids.isEmpty else { return [:] }
+    let request = SongMO.identifierSortedFetchRequest
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account), NSPredicate(format: "id IN %@", Array(ids))
+    ])
+    let songs = try context.fetch(request).map { Song(managedObject: $0) }
+    var selected = [NSManagedObjectID: SongVersionGroup]()
+    for group in SongVersionGroup.find(songs, account: account.info) {
+      if let id = decisions[group.key]?.preferred, let choice = group.versions.first(where: { $0.id == id }) {
+        selected[choice.objectID] = group
+      }
+    }
+    return selected
+  }
+
+  /// Keep the library order without materializing every song or its relationships.
+  public func songListIDs(for account: Account, searchText: String) throws -> [NSManagedObjectID] {
+    let request = NSFetchRequest<NSManagedObjectID>(entityName: "Song")
+    request.resultType = .managedObjectIDResultType
+    request.sortDescriptors = SongMO.identifierSortedFetchRequest.sortDescriptors
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account),
+      SongMO.getTitleAndArtistSearchPredicate(searchText: searchText),
+    ])
+    return try context.fetch(request)
+  }
+
+  func lyricCandidateIDs(for account: Account, missing: Bool) throws -> [NSManagedObjectID] {
+    let request = NSFetchRequest<NSManagedObjectID>(entityName: "Song")
+    request.resultType = .managedObjectIDResultType
+    request.sortDescriptors = SongMO.identifierSortedFetchRequest.sortDescriptors
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account), SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
+      NSPredicate(format: missing ? "%K == nil" : "%K != nil", #keyPath(SongMO.lyricsRelFilePath))
+    ])
+    return try context.fetch(request)
+  }
+
+  public func songsWithLyrics(for account: Account) throws -> [Song] {
+    let request = SongMO.identifierSortedFetchRequest
+    request.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
+      getFetchPredicate(forAccount: account),
+      SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
+      NSPredicate(format: "%K != nil", #keyPath(SongMO.lyricsRelFilePath)),
+    ])
+    return try context.fetch(request).compactMap { Song(managedObject: $0) }
+  }
+
   public func searchSongs(
     for account: Account,
     searchText: String,
@@ -2559,19 +2724,6 @@ public class LibraryStorage: PlayableFileCachable {
     return songMOs?.compactMap { Song(managedObject: $0) } ?? [Song]()
   }
 
-  private func getSongsDictList(account: Account, ids: Set<String>) -> [String: [Song]] {
-    let songs = getSongs(account: account, ids: ids)
-
-    var songDict = [String: [Song]]()
-    for song in songs {
-      if songDict[song.id] == nil {
-        songDict[song.id] = [Song]()
-      }
-      songDict[song.id]!.append(song)
-    }
-    return songDict
-  }
-
   private func getPodcastEpisodes(account: Account, ids: Set<String>) -> [PodcastEpisode] {
     let fetchRequest: NSFetchRequest<PodcastEpisodeMO> = PodcastEpisodeMO.fetchRequest()
     fetchRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
@@ -2660,7 +2812,7 @@ public class LibraryStorage: PlayableFileCachable {
   func getFileURL(forPlayable playable: AbstractPlayable) -> URL? {
     var absFileURL: URL?
     if let relFilePath = playable.relFilePath {
-      absFileURL = fileManager.getAbsolutefmusicPath(relFilePath: relFilePath)
+      absFileURL = fileManager.getAbsolutefmusicPath(relFilePath: relFilePath, account: playable.account?.info)
     } else {
       os_log(
         "File URL was not able to retrieve for: %s",

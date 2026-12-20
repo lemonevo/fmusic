@@ -131,8 +131,8 @@ public class FmusicKit {
       createAudioStreamingPlayerCB: {
         AudioStreamingPlayer(configuration: AudioPlayerConfiguration(
           flushQueueOnSeek: false,
-          bufferSizeInSeconds: 30,
-          secondsRequiredToStartPlaying: 1,
+          bufferSizeInSeconds: 45,
+          secondsRequiredToStartPlaying: 3,
           gracePeriodAfterSeekInSeconds: 0.5,
           secondsRequiredToStartPlayingAfterBufferUnderrun: 7,
           enableLogs: false

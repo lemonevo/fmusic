@@ -119,9 +119,6 @@ final class LoginWindowController: NSWindowController, NSWindowDelegate {
   }
 
   func windowWillClose(_ notification: Notification) {
-    // Abort a running authentication or initial sync. Cancelling the sync is safe: it
-    // mirrors the Catalyst "Skip Sync" (the account stays signed in, the indexer finishes
-    // in the background and the library populates through `.librarySongsSynced`).
     loginViewController.cancelPendingWork()
     loginViewController.onCancel = nil
     loginViewController.onLoginFinished = nil

@@ -28,9 +28,9 @@ import fmusicKit
 final class PlayerBarViewController: NSViewController, MusicPlayable {
   private let capsule = NSView()
 
-  private let artworkView = NSImageView()
-  private let titleLabel = NSTextField(labelWithString: L10n.tr("No music playing"))
-  private let artistLabel = NSTextField(labelWithString: "")
+  let artworkView = LibraryCoverView()
+  let titleLabel = NSTextField(labelWithString: L10n.tr("No music playing"))
+  let artistLabel = NSTextField(labelWithString: "")
 
   private let shuffleButton = NSButton()
   private let previousButton = NSButton()
@@ -40,7 +40,7 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
 
   private let lyricsButton = NSButton()
   private let queueButton = NSButton()
-  private let moreButton = NSButton()
+  let moreButton = NSButton()
   private let volumeIcon = NSButton()
   private let volumeSlider = NSSlider()
 
@@ -58,9 +58,9 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
   private var controlsGroupView: NSStackView?
   private var rightGroupView: NSStackView?
   private var compactMode: Bool?
-  private var playerMoreMenuPanel: PlayerMoreMenuPanel?
+  let playerMoreMenuPanel = PlayerMoreMenuPanel()
   private weak var glassBackdropView: NSView?
-  private let entityActions = PlayerEntityActions()
+  let entityActions = PlayerEntityActions()
 
   private let volumeOverlayPill = VolumeOverlayPillView()
   private var volumeOverlayWidthConstraint: NSLayoutConstraint?
@@ -84,11 +84,12 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
     didSet { updateQueueButton() }
   }
 
+  var coverPrefetch: Task<Void, Never>?
   private var clockToken: UUID?
   private var isUpdatingProgress = false
 
-  private var player: PlayerFacade { FmusicKit.shared.player }
-  private var storage: PersistentStorage { FmusicKit.shared.storage }
+  var player: PlayerFacade { FmusicKit.shared.player }
+  var storage: PersistentStorage { FmusicKit.shared.storage }
 
   /// Catalyst `SplitVC.miniPlayerWidth/Height`: a fixed, centred 700 x 54 capsule.
   static let capsuleHeight: CGFloat = 54
@@ -156,6 +157,7 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
     configureTransportButtons()
     configureRightCluster()
     configureProgressLine()
+    configureAccessibilityLabels()
 
     let controlsGroup = NSStackView(views: [
       shuffleButton,
@@ -591,42 +593,22 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
     updateQueueButton()
   }
 
-  private func refreshInfo() {
-    if let playable = player.currentlyPlaying {
-      titleLabel.stringValue = playable.title
-      artistLabel.stringValue = playable.creatorName
-    } else {
-      titleLabel.stringValue = L10n.tr("No music playing")
-      artistLabel.stringValue = ""
-    }
-  }
+  private var failureNotice: Task<Void, Never>?
 
-  private func refreshArtwork() {
-    let setting = storage.settings.accounts.activeSetting.read
-    let newImage: NSImage
-    if let playable = player.currentlyPlaying {
-      newImage = ArtworkImageLoader.image(
-        for: playable,
-        themePreference: setting.themePreference,
-        artworkDisplayPreference: setting.artworkDisplayPreference,
-        maxPixelSize: 160
-      )
-    } else {
-      newImage = ArtworkImageLoader.generatedImage(
-        theme: setting.themePreference,
-        artworkType: .song
-      )
+  func errorOccurred(error: Error) {
+    failureNotice?.cancel()
+    let message = error.localizedDescription
+    failureNotice = Task { @MainActor [weak self] in
+      await Task.yield()
+      guard !Task.isCancelled else { return }
+      self?.artistLabel.stringValue = message
+      self?.artistLabel.toolTip = message
+      try? await Task.sleep(for: .seconds(5))
+      guard !Task.isCancelled else { return }
+      self?.failureNotice = nil
+      self?.artistLabel.toolTip = nil
+      self?.refreshInfo()
     }
-    if artworkView.image !== newImage,
-       !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-       let layer = artworkView.layer {
-      let fade = CATransition()
-      fade.type = .fade
-      fade.duration = 0.22
-      fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-      layer.add(fade, forKey: "artworkCrossfade")
-    }
-    artworkView.image = newImage
   }
 
   private func refreshPlaybackState() {
@@ -794,111 +776,6 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
   }
 
   @objc
-  private func showMoreMenu() {
-    let audioOutputEntry = makeAudioOutputMenuEntry()
-    var entries: [PlayerMoreMenuPanel.Entry] = []
-
-    if let song = player.currentlyPlaying?.asSong {
-      let playlistOptions = entityActions.addToPlaylistOptions(for: song)
-      let playlistEntry: PlayerMoreMenuPanel.Entry = playlistOptions.isEmpty
-        ? .item(L10n.tr("Add to Playlist"), symbol: "text.badge.plus", enabled: false) {}
-        : .submenu(L10n.tr("Add to Playlist"), symbol: "text.badge.plus", options: playlistOptions)
-
-      entries.append(contentsOf: [
-        // Group 1: Song actions
-        .item(
-          song.isFavorite ? L10n.tr("Unmark favorite") : L10n.tr("Favorite"),
-          symbol: song.isFavorite ? "heart.fill" : "heart",
-          iconTint: song.isFavorite ? MacTheme.accentColor : nil
-        ) { [weak self] in
-          self?.entityActions.toggleFavorite()
-        },
-        playlistEntry,
-        .item(L10n.tr("Instant Mix"), symbol: "sparkles") { [weak self] in
-          self?.entityActions.instantMix()
-        },
-        .separator,
-        // Group 2: Navigation
-        .item(
-          L10n.tr("Show Album"),
-          symbol: "square.stack",
-          enabled: song.album != nil
-        ) { [weak self] in
-          self?.entityActions.showAlbum()
-        },
-        .item(
-          L10n.tr("Show Artist"),
-          symbol: "music.mic",
-          enabled: song.artist != nil
-        ) { [weak self] in
-          self?.entityActions.showArtist()
-        },
-        .separator,
-        // Group 3: Lyrics & Audio Output
-        .item(
-          L10n.tr("Desktop Lyrics"),
-          symbol: "text.bubble",
-          isChecked: storage.settings.user.isDesktopLyricsEnabled
-        ) { [weak self] in
-          self?.entityActions.toggleDesktopLyrics()
-        },
-        .item(L10n.tr("Match Online Lyrics"), symbol: "magnifyingglass") { [weak self] in
-          self?.entityActions.matchOnlineLyrics()
-        },
-        audioOutputEntry,
-        .separator,
-        // Group 4: File & sharing
-        .item(
-          L10n.tr("Download"),
-          symbol: "arrow.down.circle",
-          enabled: entityActions.canDownload(song)
-        ) { [weak self] in
-          self?.entityActions.download(song)
-        },
-        .item(L10n.tr("Share"), symbol: "square.and.arrow.up") { [weak self] in
-          guard let self else { return }
-          self.entityActions.share(song, relativeTo: self.moreButton)
-        },
-      ])
-    } else {
-      entries = [
-        .item(
-          L10n.tr("Desktop Lyrics"),
-          symbol: "text.bubble",
-          isChecked: storage.settings.user.isDesktopLyricsEnabled
-        ) { [weak self] in
-          self?.entityActions.toggleDesktopLyrics()
-        },
-        audioOutputEntry,
-      ]
-    }
-
-    let panel = PlayerMoreMenuPanel()
-    playerMoreMenuPanel = panel
-    panel.present(entries: entries, anchor: moreButton)
-  }
-
-  private func makeAudioOutputMenuEntry() -> PlayerMoreMenuPanel.Entry {
-    let devices = AudioOutputDevices.outputDevices()
-    let current = AudioOutputDevices.defaultOutputDevice()
-    var items: [PlayerMoreMenuPanel.SubmenuOption] = devices.map { device in
-      PlayerMoreMenuPanel.SubmenuOption(
-        device.name,
-        isChecked: device.id == current
-      ) {
-        AudioOutputDevices.setDefaultOutputDevice(device.id)
-      }
-    }
-    if !items.isEmpty {
-      items.append(.separator)
-    }
-    items.append(PlayerMoreMenuPanel.SubmenuOption(L10n.tr("Open System Sound Settings")) { [weak self] in
-      self?.openSoundSettings()
-    })
-    return .submenu(L10n.tr("Audio Output"), symbol: "airplayaudio", items: items)
-  }
-
-  @objc
   private func volumeIconPressed() {
     if isVolumeExpanded {
       toggleMute()
@@ -1022,7 +899,7 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
   }
 
   @objc
-  private func openSoundSettings() {
+  func openSoundSettings() {
     if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
       NSWorkspace.shared.open(url)
     }
@@ -1073,457 +950,4 @@ final class PlayerBarViewController: NSViewController, MusicPlayable {
   }
 
   func didPlaybackRateChange() {}
-}
-
-// MARK: - SeekTrackView
-
-/// Click/drag seek bar matching the behaviour of the Catalyst `SeekableTimeSlider`.
-/// Top-lit inner glow for the glass capsule. Decorative only; it must never
-/// intercept the player controls underneath it.
-private final class GlassSheenView: NSView {
-  private let gradient = CAGradientLayer()
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.cornerRadius = PlayerBarViewController.capsuleHeight / 2
-    layer?.masksToBounds = true
-    gradient.locations = [0, 0.42, 0.72, 1]
-    gradient.startPoint = CGPoint(x: 0.5, y: 1)
-    gradient.endPoint = CGPoint(x: 0.5, y: 0)
-    layer?.addSublayer(gradient)
-    apply(style: GlassStyleManager.configuration)
-  }
-
-  required init?(coder: NSCoder) {
-    nil
-  }
-
-  func apply(style: GlassStyleConfiguration) {
-    gradient.colors = [
-      NSColor.white.withAlphaComponent(style.sheenTopAlpha).cgColor,
-      NSColor.white.withAlphaComponent(style.sheenMidAlpha).cgColor,
-      NSColor.clear.cgColor,
-      NSColor.white.withAlphaComponent(style.sheenMidAlpha * 0.5).cgColor,
-    ]
-  }
-
-  override func layout() {
-    super.layout()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    layer?.cornerRadius = bounds.height / 2
-    gradient.frame = bounds
-    CATransaction.commit()
-  }
-
-  override func hitTest(_ point: NSPoint) -> NSView? { nil }
-}
-
-private final class SeekTrackView: NSView {
-  var onScrub: ((CGFloat) -> Void)?
-  var onStep: ((TimeInterval) -> Void)?
-  var durationProvider: (() -> TimeInterval)?
-  var currentFraction: CGFloat = 0
-
-  private var isHovered = false
-  private var isDragging = false
-
-  override var acceptsFirstResponder: Bool { true }
-
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    trackingAreas.forEach(removeTrackingArea)
-    addTrackingArea(
-      NSTrackingArea(
-        rect: .zero,
-        options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
-        owner: self,
-        userInfo: nil
-      )
-    )
-  }
-
-  override func resetCursorRects() {
-    addCursorRect(bounds, cursor: .pointingHand)
-  }
-
-  override func mouseEntered(with event: NSEvent) {
-    isHovered = true
-    updateHoverTooltip(for: event)
-    needsDisplay = true
-  }
-
-  override func mouseMoved(with event: NSEvent) {
-    updateHoverTooltip(for: event)
-  }
-
-  override func mouseExited(with event: NSEvent) {
-    isHovered = false
-    toolTip = L10n.tr("Seek")
-    if !isDragging { needsDisplay = true }
-  }
-
-  override func keyDown(with event: NSEvent) {
-    switch event.keyCode {
-    case 123: // Left Arrow
-      onStep?(-5)
-    case 124: // Right Arrow
-      onStep?(5)
-    default:
-      super.keyDown(with: event)
-    }
-  }
-
-  override func draw(_ dirtyRect: NSRect) {
-    // 8 pt line; hover/drag slightly brightens the soft track.
-    let bar = NSRect(x: 0, y: 0, width: bounds.width, height: 8)
-    let alpha: CGFloat = isDragging ? 0.30 : (isHovered ? 0.24 : 0.18)
-    NSColor.secondaryLabelColor.withAlphaComponent(alpha).setFill()
-    NSBezierPath(roundedRect: bar, xRadius: 4, yRadius: 4).fill()
-  }
-
-  override func mouseDown(with event: NSEvent) {
-    isDragging = true
-    needsDisplay = true
-    report(event)
-    // Track the drag until mouse-up.
-    while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-      if next.type == .leftMouseDragged {
-        report(next)
-      } else {
-        break
-      }
-    }
-    isDragging = false
-    needsDisplay = true
-  }
-
-  private func report(_ event: NSEvent) {
-    guard bounds.width > 0 else { return }
-    let x = convert(event.locationInWindow, from: nil).x
-    let fraction = min(max(x / bounds.width, 0), 1)
-    updateHoverTooltip(for: event)
-    onScrub?(fraction)
-  }
-
-  private func updateHoverTooltip(for event: NSEvent) {
-    let duration = durationProvider?() ?? 0
-    guard bounds.width > 0, duration.isFinite, duration > 0 else {
-      toolTip = L10n.tr("Seek")
-      return
-    }
-    let x = convert(event.locationInWindow, from: nil).x
-    let fraction = min(max(x / bounds.width, 0), 1)
-    let hovered = ClockTime(timeInSeconds: Int(Double(fraction) * duration)).asShortString()
-    let total = ClockTime(timeInSeconds: Int(duration)).asShortString()
-    toolTip = "\(hovered) / \(total)"
-  }
-
-  // MARK: - Accessibility
-
-  override func isAccessibilityElement() -> Bool { true }
-
-  override func accessibilityRole() -> NSAccessibility.Role? { .slider }
-
-  override func accessibilityLabel() -> String? { L10n.tr("Seek") }
-
-  override func accessibilityMinValue() -> Any? { 0.0 }
-
-  override func accessibilityMaxValue() -> Any? {
-    let duration = durationProvider?() ?? 0
-    return duration.isFinite && duration > 0 ? duration : 0.0
-  }
-
-  override func accessibilityValue() -> Any? {
-    let duration = durationProvider?() ?? 0
-    guard duration.isFinite, duration > 0 else { return 0.0 }
-    return Double(currentFraction) * duration
-  }
-
-  override func accessibilityPerformIncrement() -> Bool {
-    onStep?(5)
-    return true
-  }
-
-  override func accessibilityPerformDecrement() -> Bool {
-    onStep?(-5)
-    return true
-  }
-}
-
-// MARK: - VolumeOverlayPillView
-
-/// Apple Music macOS 26 style inline expanding volume pill: a crisp rounded
-/// capsule overlaying the right side of the player bar with a thumb-less scrub
-/// bar on the left and a dynamic mute/unmute speaker button on the right.
-@MainActor
-private final class VolumeOverlayPillView: NSView {
-  var onVolumeChange: ((Float) -> Void)?
-  var onSpeakerClick: (() -> Void)?
-
-  private let backdropView = NSView()
-  private var glassView: NSView?
-  private let tintOverlayLayer = CALayer()
-  private let scrubBar = VolumeScrubBar()
-  private let speakerButton = NSButton()
-  private var scrubBarWidthConstraint: NSLayoutConstraint?
-  private var currentVolume: Float = 0.5
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.masksToBounds = false
-    layer?.shadowColor = NSColor.black.cgColor
-    layer?.shadowOpacity = 0.12
-    layer?.shadowRadius = 8
-    layer?.shadowOffset = CGSize(width: 0, height: -1)
-
-    backdropView.wantsLayer = true
-    backdropView.layer?.cornerRadius = 22
-    backdropView.layer?.cornerCurve = .continuous
-    backdropView.layer?.masksToBounds = true
-    backdropView.layer?.borderWidth = 0.5
-    backdropView.translatesAutoresizingMaskIntoConstraints = false
-    addSubview(backdropView)
-
-    let glass: NSView
-    if #available(macOS 26.0, *) {
-      let effect = NSGlassEffectView()
-      effect.style = .regular
-      effect.cornerRadius = 22
-      glass = effect
-    } else {
-      let visual = NSVisualEffectView()
-      visual.material = .popover
-      visual.blendingMode = .withinWindow
-      visual.state = .active
-      visual.wantsLayer = true
-      visual.layer?.cornerRadius = 22
-      visual.layer?.masksToBounds = true
-      glass = visual
-    }
-    glass.translatesAutoresizingMaskIntoConstraints = false
-    glassView = glass
-    backdropView.addSubview(glass)
-
-    tintOverlayLayer.cornerRadius = 22
-    tintOverlayLayer.cornerCurve = .continuous
-    backdropView.layer?.addSublayer(tintOverlayLayer)
-
-    scrubBar.translatesAutoresizingMaskIntoConstraints = false
-    scrubBar.onScrub = { [weak self] value in
-      self?.onVolumeChange?(value)
-    }
-    backdropView.addSubview(scrubBar)
-
-    speakerButton.isBordered = false
-    speakerButton.bezelStyle = .regularSquare
-    speakerButton.imagePosition = .imageOnly
-    speakerButton.contentTintColor = .labelColor
-    speakerButton.target = self
-    speakerButton.action = #selector(speakerPressed)
-    speakerButton.toolTip = L10n.tr("Volume")
-    speakerButton.translatesAutoresizingMaskIntoConstraints = false
-    backdropView.addSubview(speakerButton)
-
-    let scrubWidth = scrubBar.widthAnchor.constraint(equalToConstant: 91)
-    scrubBarWidthConstraint = scrubWidth
-    NSLayoutConstraint.activate([
-      backdropView.topAnchor.constraint(equalTo: topAnchor),
-      backdropView.leadingAnchor.constraint(equalTo: leadingAnchor),
-      backdropView.trailingAnchor.constraint(equalTo: trailingAnchor),
-      backdropView.bottomAnchor.constraint(equalTo: bottomAnchor),
-
-      glass.topAnchor.constraint(equalTo: backdropView.topAnchor),
-      glass.leadingAnchor.constraint(equalTo: backdropView.leadingAnchor),
-      glass.trailingAnchor.constraint(equalTo: backdropView.trailingAnchor),
-      glass.bottomAnchor.constraint(equalTo: backdropView.bottomAnchor),
-
-      // Center aligns 1:1 with the collapsed volumeIcon inside the player bar.
-      speakerButton.trailingAnchor.constraint(equalTo: backdropView.trailingAnchor, constant: -11),
-      speakerButton.centerYAnchor.constraint(equalTo: backdropView.centerYAnchor),
-      speakerButton.widthAnchor.constraint(equalToConstant: 28),
-      speakerButton.heightAnchor.constraint(equalToConstant: 28),
-
-      scrubBar.trailingAnchor.constraint(equalTo: speakerButton.leadingAnchor, constant: -10),
-      scrubBar.centerYAnchor.constraint(equalTo: backdropView.centerYAnchor),
-      scrubWidth,
-      scrubBar.heightAnchor.constraint(equalToConstant: 24),
-    ])
-
-    applyAppearance()
-    setVolume(currentVolume)
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(appearanceDidChange),
-      name: .macAppearanceChanged,
-      object: nil
-    )
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(appearanceDidChange),
-      name: .macGlassStyleChanged,
-      object: nil
-    )
-  }
-
-  required init?(coder: NSCoder) {
-    nil
-  }
-
-  deinit {
-    NotificationCenter.default.removeObserver(self)
-  }
-
-  func setExpandedWidth(_ width: CGFloat) {
-    // Reserve 16 pt left margin, 10 pt gap, 28 pt speaker, 11 pt right margin.
-    scrubBarWidthConstraint?.constant = max(48, width - 65)
-  }
-
-  func setScrubBarAlpha(_ alpha: CGFloat) {
-    scrubBar.alphaValue = alpha
-  }
-
-  func animateScrubBarAlpha(to alpha: CGFloat) {
-    scrubBar.animator().alphaValue = alpha
-  }
-
-  func setVolume(_ volume: Float) {
-    let clamped = min(max(volume, 0), 1)
-    currentVolume = clamped
-    scrubBar.value = CGFloat(clamped)
-    let symbol: String
-    if clamped <= 0.001 {
-      symbol = "speaker.slash.fill"
-    } else if clamped < 0.34 {
-      symbol = "speaker.wave.1.fill"
-    } else if clamped < 0.67 {
-      symbol = "speaker.wave.2.fill"
-    } else {
-      symbol = "speaker.wave.3.fill"
-    }
-    speakerButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-      .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
-  }
-
-  @objc
-  private func speakerPressed() {
-    onSpeakerClick?()
-  }
-
-  @objc
-  private func appearanceDidChange() {
-    applyAppearance()
-  }
-
-  override func viewDidChangeEffectiveAppearance() {
-    super.viewDidChangeEffectiveAppearance()
-    applyAppearance()
-  }
-
-  override func layout() {
-    super.layout()
-    let radius = bounds.height / 2
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    backdropView.layer?.cornerRadius = radius
-    tintOverlayLayer.frame = backdropView.bounds
-    tintOverlayLayer.cornerRadius = radius
-    if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
-      glass.cornerRadius = radius
-    } else {
-      glassView?.layer?.cornerRadius = radius
-    }
-    layer?.shadowPath = CGPath(
-      roundedRect: bounds,
-      cornerWidth: radius,
-      cornerHeight: radius,
-      transform: nil
-    )
-    CATransaction.commit()
-  }
-
-  private func applyAppearance() {
-    let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-    let style = GlassStyleManager.configuration
-    if #available(macOS 26.0, *), let glass = glassView as? NSGlassEffectView {
-      glass.style = style.material == .clear ? .clear : .regular
-      glass.tintColor = isDark
-        ? NSColor.black.withAlphaComponent(0.24)
-        : NSColor.black.withAlphaComponent(0.06)
-    }
-    glassView?.alphaValue = min(1.0, style.glassAlpha + 0.06)
-    // Subtle darker glass tint so the volume pill sits one shade deeper than the
-    // parent Liquid Glass player bar instead of looking flat white or identical.
-    tintOverlayLayer.backgroundColor = isDark
-      ? NSColor.black.withAlphaComponent(0.16).cgColor
-      : NSColor.black.withAlphaComponent(0.055).cgColor
-    backdropView.layer?.backgroundColor = NSColor.clear.cgColor
-    backdropView.layer?.borderColor = isDark
-      ? NSColor.white.withAlphaComponent(0.14).cgColor
-      : NSColor.black.withAlphaComponent(0.10).cgColor
-    layer?.shadowOpacity = isDark ? 0.30 : 0.10
-    scrubBar.needsDisplay = true
-  }
-}
-
-private final class VolumeScrubBar: NSView {
-  var onScrub: ((Float) -> Void)?
-  var value: CGFloat = 0.5 {
-    didSet { needsDisplay = true }
-  }
-
-  private let barHeight: CGFloat = 8
-
-  override func resetCursorRects() {
-    addCursorRect(bounds, cursor: .pointingHand)
-  }
-
-  override func draw(_ dirtyRect: NSRect) {
-    let y = (bounds.height - barHeight) / 2
-    let trackRect = NSRect(x: 0, y: y, width: bounds.width, height: barHeight)
-    let radius = barHeight / 2
-    let trackPath = NSBezierPath(roundedRect: trackRect, xRadius: radius, yRadius: radius)
-
-    NSGraphicsContext.saveGraphicsState()
-    trackPath.addClip()
-    NSColor.labelColor.withAlphaComponent(0.18).setFill()
-    trackRect.fill()
-
-    let fillWidth = max(0, min(bounds.width, bounds.width * value))
-    if fillWidth > 0.5 {
-      let fillRect = NSRect(x: 0, y: y, width: fillWidth, height: barHeight)
-      NSColor.labelColor.setFill()
-      fillRect.fill()
-    }
-    NSGraphicsContext.restoreGraphicsState()
-  }
-
-  override func mouseDown(with event: NSEvent) {
-    report(event)
-    while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-      if next.type == .leftMouseDragged {
-        report(next)
-      } else {
-        break
-      }
-    }
-  }
-
-  override func scrollWheel(with event: NSEvent) {
-    let delta = Float(event.scrollingDeltaY) * 0.01
-    guard abs(delta) > 0.0005 else { return }
-    let next = min(max(Float(value) + delta, 0), 1)
-    value = CGFloat(next)
-    onScrub?(next)
-  }
-
-  private func report(_ event: NSEvent) {
-    guard bounds.width > 0 else { return }
-    let x = convert(event.locationInWindow, from: nil).x
-    let fraction = min(max(Float(x / bounds.width), 0), 1)
-    value = CGFloat(fraction)
-    onScrub?(fraction)
-  }
 }

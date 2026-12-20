@@ -65,11 +65,21 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
   // MARK: - Migration
 
   func migrateStore(at storeURL: URL, toVersion version: CoreDataMigrationVersion) throws {
-    try forceWALCheckpointingForStore(at: storeURL)
-
-    var currentURL = storeURL
     let migrationSteps = try migrationStepsForStore(at: storeURL, toVersion: version)
-
+    guard let first = migrationSteps.first, let last = migrationSteps.last else { return }
+    try forceWALCheckpointingForStore(at: storeURL)
+    let directory = storeURL.deletingLastPathComponent().appendingPathComponent("MigrationBackups", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let backup = directory.appendingPathComponent(UUID().uuidString + ".sqlite")
+    try NSPersistentStoreCoordinator.replaceStore(at: backup, withStoreAt: storeURL)
+    try verify(backup, model: first.sourceModel)
+    var currentURL = storeURL
+    var temporary = [URL]()
+    defer {
+      for url in temporary where FileManager.default.fileExists(atPath: url.path) {
+        try? NSPersistentStoreCoordinator.destroyStore(at: url)
+      }
+    }
     for migrationStep in migrationSteps {
       let manager = NSMigrationManager(
         sourceModel: migrationStep.sourceModel,
@@ -78,6 +88,7 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
       let destinationURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         .appendingPathComponent(UUID().uuidString)
 
+      temporary.append(destinationURL)
       do {
         try manager.migrateStore(
           from: currentURL,
@@ -89,9 +100,6 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
           destinationOptions: nil
         )
       } catch {
-        if currentURL != storeURL {
-          NSPersistentStoreCoordinator.destroyStore(at: currentURL)
-        }
         throw CoreDataMigrationError.migrationStepFailed(
           source: String(describing: migrationStep.sourceModel.versionIdentifiers),
           destination: String(describing: migrationStep.destinationModel.versionIdentifiers),
@@ -99,19 +107,51 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
         )
       }
 
-      if currentURL != storeURL {
-        // Destroy intermediate step's store
-        NSPersistentStoreCoordinator.destroyStore(at: currentURL)
-      }
-
       currentURL = destinationURL
     }
-
-    NSPersistentStoreCoordinator.replaceStore(at: storeURL, withStoreAt: currentURL)
-
-    if currentURL != storeURL {
-      NSPersistentStoreCoordinator.destroyStore(at: currentURL)
+    if version == .v51 {
+      // Populate the new inverse links on the temporary store, before replacing the original.
+      let coordinator = NSPersistentStoreCoordinator(managedObjectModel: last.destinationModel)
+      let store = try coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil,
+                                                     at: currentURL, options: nil)
+      let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+      context.persistentStoreCoordinator = coordinator
+      try context.performAndWait {
+        let library = LibraryStorage(context: context)
+        for row in try context.fetch(AccountMO.fetchRequest()) {
+          let account = Account(managedObject: row)
+          ArtistCredits.rebuild(account: account, library: library)
+          FileSourceLibraryWriter.updateArtistStatistics(account: account, library: library)
+        }
+        // A failed fetch must not silently leave pre-upgrade tracks unindexed.
+        let songs = try context.fetch(SongMO.fetchRequest())
+        for song in songs where song.artist != nil {
+          guard let performers = song.performers, performers.count > 0,
+                performers.firstObject as? ArtistMO == song.artist,
+                performers.compactMap({ $0 as? ArtistMO }).allSatisfy({ $0.account == song.account }) else {
+            throw CocoaError(.migration)
+          }
+        }
+        try context.save()
+      }
+      try coordinator.remove(store)
     }
+    try verify(currentURL, model: last.destinationModel)
+    do {
+      try NSPersistentStoreCoordinator.replaceStore(at: storeURL, withStoreAt: currentURL)
+      try verify(storeURL, model: last.destinationModel)
+    } catch {
+      try NSPersistentStoreCoordinator.replaceStore(at: storeURL, withStoreAt: backup)
+      try verify(storeURL, model: first.sourceModel)
+      throw error
+    }
+  }
+
+  private func verify(_ url: URL, model: NSManagedObjectModel) throws {
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+    let store = try coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil,
+                                                   at: url, options: [NSReadOnlyPersistentStoreOption: true])
+    try coordinator.remove(store)
   }
 
   private func migrationStepsForStore(
@@ -125,7 +165,7 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
       throw CoreDataMigrationError.unknownStoreVersion(storeURL)
     }
 
-    return migrationSteps(
+    return try migrationSteps(
       fromSourceVersion: sourceVersion,
       toDestinationVersion: destinationVersion
     )
@@ -134,13 +174,13 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
   private func migrationSteps(
     fromSourceVersion sourceVersion: CoreDataMigrationVersion,
     toDestinationVersion destinationVersion: CoreDataMigrationVersion
-  )
+  ) throws
     -> [CoreDataMigrationStep] {
     var sourceVersion = sourceVersion
     var migrationSteps = [CoreDataMigrationStep]()
 
     while sourceVersion != destinationVersion, let nextVersion = sourceVersion.nextVersion() {
-      let migrationStep = CoreDataMigrationStep(
+      let migrationStep = try CoreDataMigrationStep(
         sourceVersion: sourceVersion,
         destinationVersion: nextVersion
       )
@@ -149,6 +189,7 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
       sourceVersion = nextVersion
     }
 
+    guard sourceVersion == destinationVersion else { throw CocoaError(.migrationMissingMappingModel) }
     return migrationSteps
   }
 
@@ -165,7 +206,7 @@ class CoreDataMigrator: CoreDataMigratorProtocol {
         NSPersistentStoreCoordinator(managedObjectModel: currentModel)
 
       let options = [NSSQLitePragmasOption: ["journal_mode": "DELETE"]]
-      let store = persistentStoreCoordinator.addPersistentStore(at: storeURL, options: options)
+      let store = try persistentStoreCoordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: storeURL, options: options)
       try persistentStoreCoordinator.remove(store)
     } catch {
       throw CoreDataMigrationError.walCheckpointFailed(error)
@@ -179,7 +220,7 @@ extension CoreDataMigrationVersion {
   fileprivate static func compatibleVersionForStoreMetadata(_ metadata: [String: Any])
     -> CoreDataMigrationVersion? {
     let compatibleVersion = CoreDataMigrationVersion.allCases.first {
-      let model = NSManagedObjectModel.managedObjectModel(forResource: $0.rawValue)
+      guard let model = try? NSManagedObjectModel.managedObjectModel(forResource: $0.rawValue) else { return false }
 
       return model.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata)
     }

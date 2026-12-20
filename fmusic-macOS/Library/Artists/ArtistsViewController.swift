@@ -22,8 +22,7 @@ import fmusicKit
 
 /// `.artists` — artist list with circular artwork, name and album/song counts.
 ///
-/// Double-click (or the context menu) starts playback of the whole artist. The list
-/// respects the global `artistsFilterSetting` (all / album artists / favourites).
+/// Include guest performers even when they own no albums.
 @MainActor
 class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate,
   ContentSearchable {
@@ -82,6 +81,15 @@ class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableVie
     root.addSubview(subtitleLabel)
     root.addSubview(scrollView)
     root.addSubview(emptyLabel)
+    if !forceFavoritesOnly {
+      favoritesButton.translatesAutoresizingMaskIntoConstraints = false
+      root.addSubview(favoritesButton)
+      NSLayoutConstraint.activate([
+        favoritesButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
+        favoritesButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+        titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: favoritesButton.leadingAnchor, constant: -12),
+      ])
+    }
 
     NSLayoutConstraint.activate([
       titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
@@ -185,6 +193,7 @@ class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableVie
     play.target = self
     play.tag = row
     menu.addItem(play)
+    LibraryMenu.addFavoriteAction(artists[row], to: menu)
     return menu
   }
 
@@ -201,9 +210,7 @@ class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableVie
       return
     }
     let accountID = storage.main.library.getAccount(info: accountInfo).managedObject.objectID
-    let filter: ArtistCategoryFilter = forceFavoritesOnly
-      ? .favorites
-      : storage.settings.user.artistsFilterSetting
+    let favoritesOnly = forceFavoritesOnly
 
     Task { [weak self] in
       guard let self else { return }
@@ -211,14 +218,10 @@ class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableVie
       let objectIDs = try? await storage.async.performAndGet { companion
         -> [NSManagedObjectID] in
         let account = companion.library.getAccount(managedObjectId: accountID)
-        switch filter {
-        case .all:
-          return companion.library.getArtists(for: account).map(\.managedObject.objectID)
-        case .favorites:
-          return companion.library.getFavoriteArtists(for: account).map(\.managedObject.objectID)
-        case .albumArtists:
-          return companion.library.getAlbumArtists(for: account).map(\.managedObject.objectID)
-        }
+        let artists = favoritesOnly
+          ? companion.library.getFavoriteArtists(for: account)
+          : companion.library.getArtists(for: account)
+        return artists.filter { $0.songCount > 0 }.map(\.managedObject.objectID)
       }
       guard generation == self.reloadGeneration,
             storage.settings.accounts.active == accountInfo else { return }
@@ -230,18 +233,24 @@ class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableVie
     }
   }
 
-  private func applyFilter() {
+  private lazy var favoritesButton = NSButton(
+    checkboxWithTitle: L10n.tr("Favorites Only"), target: self, action: #selector(applyFilter)
+  )
+
+  @objc private func applyFilter() {
+    let candidates = favoritesButton.state == .on ? allArtists.filter { $0.isFavorite } : allArtists
     let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
     if query.isEmpty {
-      artists = allArtists
+      artists = candidates
     } else {
-      artists = allArtists.filter { $0.name.localizedCaseInsensitiveContains(query) }
+      artists = candidates.filter { $0.name.localizedCaseInsensitiveContains(query) }
     }
     tableView.reloadData()
     subtitleLabel.stringValue = artists.isEmpty
       ? ""
       : LibraryCountText.artists(artists.count)
-    emptyLabel.stringValue = emptyMessage
+    emptyLabel.stringValue = favoritesButton.state == .on
+      ? L10n.tr("No %@", L10n.tr("Favorite Artists")) : emptyMessage
     emptyLabel.isHidden = !artists.isEmpty
   }
 
@@ -325,7 +334,7 @@ class ArtistsViewController: NSViewController, NSTableViewDataSource, NSTableVie
 /// Row content: circular artist artwork, name and a "N Albums · N Songs" detail line.
 @MainActor
 private final class ArtistCellView: NSTableCellView {
-  private let artworkView = NSImageView()
+  private let artworkView = LibraryCoverView()
   private let nameLabel = NSTextField(labelWithString: "")
   private let detailLabel = NSTextField(labelWithString: "")
 
@@ -374,7 +383,7 @@ private final class ArtistCellView: NSTableCellView {
   }
 
   func configure(artist: Artist) {
-    artworkView.image = LibraryAppearance.artworkImage(for: artist)
+    artworkView.display(artist)
     nameLabel.stringValue = artist.name
 
     let albumCount = artist.albumCount > 0 ? artist.albumCount : artist.albums.count

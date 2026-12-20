@@ -11,6 +11,8 @@ import fmusicKit
 
 @MainActor
 final class LyricsSettingsViewController: SettingsPageViewController {
+  private var fillTask: Task<Void, Never>?
+
   init() {
     super.init(title: L10n.tr("Lyrics"))
   }
@@ -31,7 +33,53 @@ final class LyricsSettingsViewController: SettingsPageViewController {
     ) { isOn in
       SettingsStore.updateUser { $0.isLyricsSmoothScrolling = isOn }
     }
-    addSection(header: L10n.tr("Lyrics"), rows: [smoothScrollingRow])
+    // MARK: Lyrics sync
+
+    let lyricsOffsetRow = makeSliderRow(
+      title: L10n.tr("Lyrics Offset"),
+      subtitle: L10n.tr(
+        "Positive values show the lyrics earlier, negative values later. 0 ms keeps the lyrics in sync."
+      ),
+      value: Double(user.lyricsOffsetMs),
+      range: -500 ... 500,
+      step: 50,
+      sliderWidth: 180,
+      valueWidth: 100,
+      valueFormatter: { value in
+        Self.lyricsOffsetDescription(Int(value.rounded()))
+      }
+    ) { value in
+      let offset = min(500, max(-500, Int(value.rounded())))
+      guard offset != SettingsStore.user.lyricsOffsetMs else { return }
+      // Copy-mutate-assign like every other settings control so the packaged settings
+      // observer encodes the new value exactly once.
+      SettingsStore.updateUser { $0.lyricsOffsetMs = offset }
+      // Lyrics pages, the sidebar lyrics pane and the desktop lyrics overlay cache the
+      // offset and re-read it when this core notification arrives.
+      FmusicKit.shared.notificationHandler.post(
+        name: .lyricsOffsetChanged,
+        object: nil,
+        userInfo: nil
+      )
+    }
+    let fillRow = actionRow("批量补全缺失歌词", button: fillTask == nil ? "开始" : "停止") { [weak self] in
+      guard let self else { return }
+      if let task = self.fillTask { task.cancel(); return }
+      guard let info = SettingsStore.activeAccount, SettingsStore.user.isOnlineMode else {
+        LibraryMenu.message("请先选择音乐来源并退出离线模式")
+        return
+      }
+      self.fillTask = Task { @MainActor [weak self] in
+        let result = await OnlineLyricsService.shared.fillAbsentLyrics(info)
+        self?.fillTask = nil
+        self?.reloadForm()
+        guard !Task.isCancelled, SettingsStore.activeAccount == info else { return }
+        LibraryMenu.message("检查了 \(result.total) 首缺词歌曲，补全 \(result.added) 首。")
+      }
+      self.reloadForm()
+    }
+
+    addSection(rows: [smoothScrollingRow, lyricsOffsetRow, fillRow])
 
     let desktopLyricsRow = makeSwitchRow(
       title: L10n.tr("Desktop Lyrics"),
@@ -121,6 +169,16 @@ final class LyricsSettingsViewController: SettingsPageViewController {
     ) { isOn in
       SettingsStore.updateUser { $0.isMenuBarLyricsEnabled = isOn }
     }
-    addSection(header: L10n.tr("Menu Bar Lyrics"), rows: [menuBarLyricsRow])
+    addSection(rows: [menuBarLyricsRow])
+  }
+
+  /// Mirrors the wording used by the lyrics page and the desktop lyrics offset controls.
+  private static func lyricsOffsetDescription(_ milliseconds: Int) -> String {
+    guard milliseconds != 0 else { return L10n.tr("Synced") }
+    let seconds = String(format: "%.2fs", abs(Double(milliseconds)) / 1_000)
+    let direction = milliseconds > 0
+      ? L10n.tr("Lyrics ahead by")
+      : L10n.tr("Lyrics behind by")
+    return "\(direction) \(seconds)"
   }
 }

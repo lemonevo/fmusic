@@ -68,7 +68,12 @@ public struct LoginCredentials: Sendable, Codable {
       return localFolderPath ?? serverUrl
     }
     if backendApi == .webdav {
-      return serverUrl
+      guard var parts = URLComponents(string: serverUrl), parts.host != nil else { return "—" }
+      parts.user = nil
+      parts.password = nil
+      parts.query = nil
+      parts.fragment = nil
+      return parts.string ?? "—"
     }
     guard let url = URL(string: serverUrl),
           let host = url.host else {

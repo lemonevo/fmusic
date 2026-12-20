@@ -14,26 +14,22 @@ final class RemoteMp4Restructure {
 
   private var audioData: Data
 
-  private var atomOffset: Int = 0
-  private var atoms: [MP4Atom] = []
-  private var ftyp: MP4Atom?
-  private var foundMoov = false
-  private var foundMdat = false
-
+  // Share the source lock so closing or seeking cannot race either stage
+  // of MP4 header reconstruction. The completion may reopen the source.
+  private let lock: NSRecursiveLock
+  private var generation: UInt64 = 0
+  private var tailRequest: URLSessionDataTask?
   private var task: NetworkDataStream?
 
   private(set) var dataOptimized: Bool = false
-
-  private var moovAtomSize: Int = 0
 
   private let url: URL
   private let networking: NetworkingClient
 
   private let mp4Restructure: Mp4Restructure
 
-  private var ignoreFailureDueToCancel: Bool = false
-
-  init(url: URL, networking: NetworkingClient, restructure: Mp4Restructure = Mp4Restructure()) {
+  init(url: URL, networking: NetworkingClient, lock: NSRecursiveLock, restructure: Mp4Restructure = Mp4Restructure()) {
+    self.lock = lock
     self.url = url
     self.networking = networking
     self.audioData = Data()
@@ -41,6 +37,11 @@ final class RemoteMp4Restructure {
   }
 
   func clear() {
+    lock.lock()
+    defer { lock.unlock() }
+    generation &+= 1
+    tailRequest?.cancel()
+    tailRequest = nil
     mp4Restructure.clear()
     audioData = Data()
     task?.cancel()
@@ -64,74 +65,79 @@ final class RemoteMp4Restructure {
   /// [ftyp][moov][mdat]
   ///
   func optimizeIfNeeded(completion: @escaping (Result<RestructuredData?, Error>) -> ()) {
-    task = networking.stream(request: urlForPartialContent(with: url, offset: 0))
-      .responseStream { [weak self] event in
-        guard let self else { return }
-        switch event {
-        case .response:
-          break
-        case let .stream(.success(response)):
-          guard let data = response.data else {
+    let request = networking.stream(request: urlForPartialContent(with: url, offset: 0))
+    task = request
+    request.responseStream { [weak self, weak request] event in
+      guard let self, let request else { return }
+      lock.lock()
+      defer { lock.unlock() }
+      guard task === request else { return }
+      switch event {
+      case .response:
+        break
+      case let .stream(.success(response)):
+        guard let data = response.data else {
+          task?.cancel()
+          task = nil
+          audioData = Data()
+          completion(.failure(Mp4RestructureError.unableToRestructureData))
+          return
+        }
+        audioData.append(data)
+        do {
+          switch try mp4Restructure.checkIsOptimized(data: audioData) {
+          case .undetermined:
+            break // keep streaming until decision can be made
+          case .optimized:
             audioData = Data()
-            completion(.failure(Mp4RestructureError.unableToRestructureData))
-            return
-          }
-          audioData.append(data)
-          do {
-            switch try mp4Restructure.checkIsOptimized(data: audioData) {
-            case .undetermined:
-              break // keep streaming until decision can be made
-            case .optimized:
-              audioData = Data()
-              ignoreFailureDueToCancel = true
+            task?.cancel()
+            task = nil
+            completion(.success(nil))
+          case let .needsRestructure(moovOffset):
+            guard response.response?.statusCode == 206 else {
               task?.cancel()
               task = nil
-              completion(.success(nil))
-            case let .needsRestructure(moovOffset):
-              guard response.response?.statusCode == 206 else {
-                Logger.error(
-                  "⛔️ mp4 error: no moov before mdat and the stream is not seekable",
-                  category: .networking
-                )
-                completion(.failure(Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek))
-                return
-              }
-              // stop request, fetch moov and restructure
               audioData = Data()
-              ignoreFailureDueToCancel = true
-              task?.cancel()
-              task = nil
-              fetchAndRestructureMoovAtom(offset: moovOffset) { result in
-                switch result {
-                case let .success(value):
-                  self.dataOptimized = true
-                  completion(.success(RestructuredData(
-                    initialData: value.data,
-                    mdatOffset: value.offset
-                  )))
-                case let .failure(error):
-                  completion(.failure(Mp4RestructureError.networkError(error)))
-                }
+              Logger.error(
+                "⛔️ mp4 error: no moov before mdat and the stream is not seekable",
+                category: .networking
+              )
+              completion(.failure(Mp4RestructureError.nonOptimizedMp4AndServerCannotSeek))
+              return
+            }
+            // stop request, fetch moov and restructure
+            audioData = Data()
+            task?.cancel()
+            task = nil
+            fetchAndRestructureMoovAtom(offset: moovOffset) { result in
+              switch result {
+              case let .success(value):
+                self.dataOptimized = true
+                completion(.success(RestructuredData(
+                  initialData: value.data,
+                  mdatOffset: value.offset
+                )))
+              case let .failure(error):
+                completion(.failure(Mp4RestructureError.networkError(error)))
               }
             }
-          } catch {
-            completion(.failure(Mp4RestructureError.invalidAtomSize))
           }
-        case let .stream(.failure(error)):
-          // Ignore the error if it was caused by our intentional cancel
-          if ignoreFailureDueToCancel {
-            ignoreFailureDueToCancel = false
-            break
-          }
-          let nsError = error as NSError
-          if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
-            break
-          }
-          completion(.failure(Mp4RestructureError.networkError(error)))
-        case .complete:
+        } catch {
+          task?.cancel()
+          task = nil
+          audioData = Data()
+          completion(.failure(Mp4RestructureError.invalidAtomSize))
+        }
+      case let .stream(.failure(error)):
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled {
           break
         }
+        completion(.failure(Mp4RestructureError.networkError(error)))
+      case .complete:
+        completion(.failure(Mp4RestructureError.unableToRestructureData))
       }
+    }
     task?.resume()
   }
 
@@ -139,11 +145,16 @@ final class RemoteMp4Restructure {
     offset: Int,
     completion: @escaping (Result<(data: Data, offset: Int), Error>) -> ()
   ) {
-    networking.task(request: urlForPartialContent(
+    let started = generation
+    tailRequest = networking.task(request: urlForPartialContent(
       with: url,
       offset: offset
     )) { [weak self] result in
       guard let self else { return }
+      lock.lock()
+      defer { lock.unlock() }
+      guard generation == started else { return }
+      tailRequest = nil
       switch result {
       case let .success(data):
         do {
@@ -157,8 +168,6 @@ final class RemoteMp4Restructure {
       }
     }
   }
-
-  // removed warmup range helper
 
   private func urlForPartialContent(with url: URL, offset: Int) -> URLRequest {
     var urlRequest = URLRequest(url: url)

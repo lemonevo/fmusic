@@ -27,7 +27,7 @@ extension NSFetchedResultsController {
   func fetch() {
     do {
       try performFetch()
-    } catch let error as NSError {
+    } catch {
       // Silent: a failed fetch is reported through the controller state.
     }
   }

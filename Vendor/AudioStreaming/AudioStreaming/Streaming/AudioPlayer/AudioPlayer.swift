@@ -88,11 +88,7 @@ open class AudioPlayer {
     let playingEntry = playerContext.audioPlayingEntry
     playerContext.entriesLock.unlock()
     guard let entry = playingEntry else { return 0 }
-    entry.seekRequest.lock.lock()
-    let seekRequested = entry.seekRequest.requested
-    let seekTime = entry.seekRequest.time
-    entry.seekRequest.lock.unlock()
-    if seekRequested {
+    if let seekTime = entry.seekRequest.pending?.time {
       return seekTime
     }
     return entry.progress
@@ -293,9 +289,12 @@ open class AudioPlayer {
   ///
   /// - parameter url: A `URL` specifying the audio context to be played.
   /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
-  public func play(url: URL, headers: [String: String]) {
+  @discardableResult
+  public func play(url: URL, headers: [String: String], capture: StreamFileCapture? = nil) -> UUID {
     let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
+    audioEntry.installCapture(capture)
     play(audioEntry: audioEntry)
+    return audioEntry.id.unique
   }
 
   /// Starts the audio playback for the given URL
@@ -405,29 +404,47 @@ open class AudioPlayer {
   }
 
   public func removeFromQueue(url: URL) {
-    serializationQueue.sync {
-      if let item = entriesQueue.items(type: .upcoming)
-        .first(where: { $0.id.id == url.absoluteString }) {
-        entriesQueue.remove(item: item, type: .upcoming)
-
-        if playerContext.audioPlayingEntry?.id.id == item.id.id {
-          stop(clearQueue: false)
-        }
-      }
+    if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.id == url.absoluteString }) {
+      cancelQueuedEntry(item.id.unique)
     }
+  }
+
+  // A URL may occur twice in the same playlist. Never cancel a newly queued
+  // copy when an earlier preload for the same URL becomes obsolete.
+  public func cancelQueuedEntry(_ id: UUID) {
     checkRenderWaitingAndNotifyIfNeeded()
     sourceQueue.async { [weak self] in
-      self?.processSource()
+      guard let self else { return }
+      if let item = entriesQueue.items(type: .upcoming).first(where: { $0.id.unique == id }) {
+        entriesQueue.remove(item: item, type: .upcoming)
+      } else if let item = entriesQueue.items(type: .buffering).first(where: { $0.id.unique == id }) {
+        entriesQueue.remove(item: item, type: .buffering)
+        // The ring may already contain samples from this entry. Refill it
+        // from the current position without overriding a user seek.
+        if let current = playerContext.entriesLock.withLock(body: { self.playerContext.audioPlayingEntry }),
+           current !== item, isSeekable, playerContext.internalState != .pendingNext {
+          let time = current.progress
+          if current.seekRequest.submitIfIdle(time) { current.suspend() }
+        }
+      } else { return }
+      processSource()
     }
+  }
+
+  var currentEntryID: UUID? {
+    playerContext.entriesLock.withLock { playerContext.audioPlayingEntry?.id.unique }
   }
 
   /// Queues the specified URL
   ///
   /// - Parameter url: A `URL` specifying the audio content to be played.
   /// - parameter headers: A `Dictionary` specifying any additional headers to be pass to the network request.
-  public func queue(url: URL, headers: [String: String], after afterUrl: URL? = nil) {
+  @discardableResult
+  public func queue(url: URL, headers: [String: String], capture: StreamFileCapture? = nil, after afterUrl: URL? = nil) -> UUID {
     let audioEntry = entryProvider.provideAudioEntry(url: url, headers: headers)
+    audioEntry.installCapture(capture)
     queue(audioEntry: audioEntry, after: afterUrl)
+    return audioEntry.id.unique
   }
 
   /// Queues the specified URLs
@@ -517,8 +534,6 @@ open class AudioPlayer {
     if crossfadeDuration > 0 { crossfadeTimer.activate() }
     let hasPendingSeek = playerContext.entriesLock.withLock {
       guard let playingEntry = playerContext.audioPlayingEntry else { return false }
-      playingEntry.seekRequest.lock.lock()
-      defer { playingEntry.seekRequest.lock.unlock() }
       return playingEntry.seekRequest.requested
     }
     playerContext.setInternalState(to: stateBeforePaused)
@@ -563,16 +578,8 @@ open class AudioPlayer {
     guard let playingEntry = playerContext.audioPlayingEntry else {
       return
     }
-    playingEntry.seekRequest.lock.lock()
-    let alreadyRequestedToSeek = playingEntry.seekRequest.requested
-    playingEntry.seekRequest.requested = true
-    playingEntry.seekRequest.time = time
-    playingEntry.seekRequest.lock.unlock()
-
-    if !alreadyRequestedToSeek {
-      playingEntry.seekRequest.version.write { version in
-        version += 1
-      }
+    guard time.isFinite else { return }
+    if playingEntry.seekRequest.submit(max(0, time)) {
       playingEntry.suspend()
       checkRenderWaitingAndNotifyIfNeeded()
       sourceQueue.async { [weak self] in
@@ -868,30 +875,22 @@ open class AudioPlayer {
     if let playingEntry = snapshot.playing,
        playingEntry.audioStreamState.processedDataFormat,
        playingEntry.calculatedBitrate() > 0.0 {
-      let currSeekVersion = playingEntry.seekRequest.version.value
-      playingEntry.seekRequest.lock.lock()
-      let originalSeekToTimeRequested = playingEntry.seekRequest.requested
-      playingEntry.seekRequest.lock.unlock()
-
-      if originalSeekToTimeRequested, playerContext.audioReadingEntry === playingEntry {
-        processSeekTime()
-
-        let version = playingEntry.seekRequest.version.value
-        if currSeekVersion == version {
-          playingEntry.seekRequest.lock.lock()
-          playingEntry.seekRequest.requested = false
-          playingEntry.seekRequest.lock.unlock()
+      if let request = playingEntry.seekRequest.pending,
+         playerContext.audioReadingEntry === playingEntry {
+        processSeekTime(request.time)
+        if playingEntry.seekRequest.finish(version: request.version) {
+          sourceQueue.async { [weak self] in self?.processSource() }
         }
       }
     }
   }
 
-  private func processSeekTime() {
+  private func processSeekTime(_ time: Double) {
     assert(
       playerContext.audioReadingEntry === playerContext.audioPlayingEntry,
       "reading and playing entry must be the same"
     )
-    fileStreamProcessor.processSeek()
+    fileStreamProcessor.processSeek(to: time)
   }
 
   // MARK: - Crossfade
@@ -1058,9 +1057,7 @@ open class AudioPlayer {
         nextEntry.lock.withLock {
           nextEntry.seekTime = 0
         }
-        nextEntry.seekRequest.lock.withLock {
-          nextEntry.seekRequest.requested = false
-        }
+        nextEntry.seekRequest.clear()
       }
 
       // Track entries as they transition (NOT for .all mode - handled separately to preserve order)
@@ -1181,11 +1178,11 @@ open class AudioPlayer {
     }
   }
 
-  private func raiseUnexpected(error: AudioPlayerError) {
+  private func raiseUnexpected(error: AudioPlayerError, entry: UUID? = nil) {
     playerContext.setInternalState(to: .error)
     asyncOnMain { [weak self] in
       guard let self = self else { return }
-      delegate?.audioPlayerUnexpectedError(player: self, error: error)
+      delegate?.audioPlayerUnexpectedError(player: self, error: error, entry: entry)
     }
     Logger.error("Error: \(error.localizedDescription)", category: .generic)
   }
@@ -1271,7 +1268,7 @@ extension AudioPlayer: AudioStreamSourceDelegate {
       let openFileStreamStatus = fileStreamProcessor.openFileStream(with: source.audioFileHint)
       guard openFileStreamStatus == noErr else {
         let streamError = AudioFileStreamError(status: openFileStreamStatus)
-        raiseUnexpected(error: .audioSystemError(.fileStreamError(streamError)))
+        errorOccurred(source: source, error: AudioPlayerError.audioSystemError(.fileStreamError(streamError)))
         return
       }
     }
@@ -1279,10 +1276,8 @@ extension AudioPlayer: AudioStreamSourceDelegate {
     if fileStreamProcessor.isFileStreamOpen {
       let streamBytesStatus = fileStreamProcessor.parseFileStreamBytes(data: data)
       guard streamBytesStatus == noErr else {
-        if let playingEntry = playerContext.audioPlayingEntry, playingEntry.has(same: source) {
-          let streamBytesError = AudioFileStreamError(status: streamBytesStatus)
-          raiseUnexpected(error: .streamParseBytesFailure(streamBytesError))
-        }
+        let streamError = AudioFileStreamError(status: streamBytesStatus)
+        errorOccurred(source: source, error: AudioPlayerError.streamParseBytesFailure(streamError))
         return
       }
 
@@ -1293,8 +1288,32 @@ extension AudioPlayer: AudioStreamSourceDelegate {
   }
 
   public func errorOccurred(source: CoreAudioStreamSource, error: Error) {
-    guard let entry = playerContext.audioReadingEntry, entry.has(same: source) else { return }
-    raiseUnexpected(error: .networkError(.failure(error)))
+    sourceQueue.async { [weak self] in
+      guard let self else { return }
+      // Serialize with promotion from buffering to playing. A failed probe has
+      // contributed no PCM, so it can be dropped without flushing the renderer.
+      let failed: AudioEntry? = serializationQueue.sync {
+        guard let entry = self.playerContext.entriesLock.withLock(body: { self.playerContext.audioReadingEntry }),
+              entry.has(same: source) else { return nil }
+        if entry.lock.withLock(body: { entry.framesState.queued == 0 }),
+           self.entriesQueue.items(type: .buffering).contains(where: { $0 === entry }) {
+          self.entriesQueue.remove(item: entry, type: .buffering)
+          self.playerContext.entriesLock.withLock { self.playerContext.audioReadingEntry = nil }
+          return entry
+        }
+        self.raiseUnexpected(error: error as? AudioPlayerError ?? .networkError(.failure(error)), entry: entry.id.unique)
+        return nil
+      }
+      guard let failed else { return }
+      failed.delegate = nil
+      failed.close()
+      let id = failed.id
+      asyncOnMain { [weak self] in
+        guard let self else { return }
+        delegate?.audioPlayerPreloadFailed(player: self, entry: id)
+      }
+      processSource()
+    }
   }
 
   public func endOfFileOccurred(source: CoreAudioStreamSource) {
@@ -1325,6 +1344,12 @@ extension AudioPlayer: AudioStreamSourceDelegate {
       Logger.debug("Failed to flush remaining packets at EOF: \(flushStatus)", category: .generic)
     }
 
+    // An empty decoder cannot reach a rendered end frame. A seek to EOF
+    // may legitimately have no new frames and must keep normal completion.
+    if readingEntry.lock.withLock(body: { readingEntry.framesState.queued == 0 && readingEntry.seekTime == 0 }) {
+      errorOccurred(source: source, error: AudioPlayerError.dataNotFound)
+      return
+    }
     readingEntry.lock.lock()
     readingEntry.framesState.lastFrameQueued = readingEntry.framesState.queued
     readingEntry.lock.unlock()

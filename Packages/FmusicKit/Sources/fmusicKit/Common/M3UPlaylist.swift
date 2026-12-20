@@ -69,7 +69,7 @@ public enum M3UCodec {
     var lines = ["#EXTM3U"]
     for playable in playables {
       guard let url = playable.url, !url.isEmpty else { continue }
-      let artist = playable.asSong?.artist?.name ?? ""
+      let artist = playable.asSong?.artistDisplay ?? ""
       let title = playable.title
       let display = artist.isEmpty ? title : "\(artist) - \(title)"
       lines.append("#EXTINF:\(playable.duration),\(display)")
@@ -101,7 +101,7 @@ public enum M3UImportMatcher {
         byPath[entry.path] = entry.song
       }
       byFile[entry.file, default: []].append(entry.song)
-      let artistTitle = "\(entry.song.artist?.name ?? "") - \(entry.song.title)"
+      let artistTitle = "\(entry.song.artistDisplay ?? "") - \(entry.song.title)"
       byArtistTitle[normalizeLabel(artistTitle), default: []].append(entry.song)
       byTitle[normalizeLabel(entry.song.title), default: []].append(entry.song)
     }

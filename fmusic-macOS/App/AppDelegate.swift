@@ -17,6 +17,7 @@
 //
 
 import AppKit
+import CoreServices
 import fmusicKit
 import os.log
 import UniformTypeIdentifiers
@@ -39,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   /// One-shot timer behind Playback ▸ Sleep Timer. Kept on the delegate so it keeps
   /// running while the library window is closed and the app stays in the background.
+  private var memoryPressure: DispatchSourceMemoryPressure?
   private var sleepTimer: Timer?
   private(set) var sleepTimerMinutes: Int?
 
@@ -54,6 +56,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
+    do { try CacheFileManager.prepareLocation() }
+    catch {
+      if CacheFileManager.requestedLocation != nil {
+        CacheFileManager.requestLocation(nil)
+        LibraryMenu.message("切换缓存目录失败，保留原位置。\n" + error.localizedDescription)
+      }
+      if CacheFileManager.shared.getfmusicPath() == nil {
+        LibraryMenu.message("缓存目录不可用，请连接存储设备后重新打开。")
+        NSApp.terminate(nil)
+        return
+      }
+    }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(accountPersistenceFailed(_:)),
+      name: fmusicSettings.accountPersistenceFailure, object: nil
+    )
+    do {
+      try fmusicSettings.prepareAccounts()
+    } catch {
+      let alert = NSAlert()
+      alert.messageText = "账号凭据需要检查"
+      alert.informativeText = error.localizedDescription + " 原有配置已保留。请检查钥匙串权限后重新打开，或重新添加同一来源。"
+      alert.addButton(withTitle: "继续")
+      alert.runModal()
+    }
     MacTheme.applyAppearanceMode()
     NotificationCenter.default.addObserver(
       self,
@@ -63,6 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     AppIconManager.applySavedIcon()
     NSApp.mainMenu = MainMenuBuilder.build()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(sidebarChanged), name: .macSidebarConfigurationChanged, object: nil
+    )
 
     ensurePersistentStoreReady()
     bootstrapCore()
@@ -95,6 +125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     if arguments.contains("--settings") {
       showSettings(nil)
     }
+  }
+
+  @objc private func accountPersistenceFailed(_ notification: Notification) {
+    LibraryMenu.message(notification.object as? String ?? "账号设置保存失败。")
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -187,7 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return
       } catch {
         os_log(
-          "Persistent store failed to load: %{public}@",
+          "Persistent store failed to load: %{private}@",
           log: fmusic.log,
           type: .error,
           error.localizedDescription
@@ -241,6 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    memoryPressure?.cancel()
+    memoryPressure = nil
+    LocalMusicWatcher.shared.stop()
     sleepTimer?.invalidate()
     sleepTimer = nil
     lyricsOverlay?.stop()
@@ -248,6 +285,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func bootstrapCore() {
+    let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    pressure.setEventHandler { MainActor.assumeIsolated { ArtworkImageLoader.clearCache() } }
+    pressure.resume()
+    memoryPressure = pressure
     let storage = fmusic.storage
     storage.purgeLegacyCatalystDefaultsIfNeeded()
     fmusic.libraryUpdater.performAccountCleanUpIfNeccessaryInBackground()
@@ -256,8 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Creating the player restores the queue, the audio engine and the now playing state.
     let player = self.player
 
-    guard storage.settings.app.isLibrarySynced,
-          storage.settings.accounts.active != nil else { return }
+    // Install observers and scheduling even when the first login happens later.
 
     // Keep the first window responsive: run the one-shot library migrations and
     // manager startup after the first runloop turn. The updater and manager setup
@@ -265,11 +305,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     Task { @MainActor [weak self] in
       guard let self else { return }
       try? await Task.sleep(nanoseconds: 250_000_000)
-      self.fmusic.libraryUpdater.performSmallBlockingLibraryUpdatesIfNeeded()
+      if self.storage.settings.accounts.active != nil {
+        self.fmusic.libraryUpdater.performSmallBlockingLibraryUpdatesIfNeeded()
+      }
       for accountInfo in self.storage.settings.accounts.allAccounts {
-        self.fmusic.getMeta(accountInfo).startManagerForNormalOperation(player: player)
+        if self.storage.settings.accounts.getSetting(accountInfo).read.loginCredentials != nil,
+           !LibraryResyncService.isSyncing(accountInfo) {
+          self.fmusic.getMeta(accountInfo).startManagerForNormalOperation(player: player)
+        }
       }
       self.fmusic.userStatistics.sessionStarted()
+      OfflineDownloads.shared.restore()
+      LocalMusicWatcher.shared.start()
+      Task { await WebDAVSchedule.run() }
+      if let active = self.storage.settings.accounts.active {
+        await MetadataBackfillService.shared.restoreCachedArtwork(accountInfo: active)
+        if self.storage.settings.accounts.active == active {
+          _ = await MetadataBackfillService.shared.backfill(accountInfo: active)
+        }
+      }
     }
 
     let overlay = LyricsOverlayController()
@@ -315,14 +369,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   // MARK: - Windows
 
+  func showLibrarySources() {
+    showSettings(nil)
+    (settingsWindowController?.window?.contentViewController as? SettingsViewController)?.showLibrarySources()
+  }
+
   @objc
   func showSettings(_ sender: Any?) {
     if settingsWindowController == nil {
       settingsWindowController = SettingsWindowController()
     }
     guard let settingsWindow = settingsWindowController?.window else { return }
-    if let mainWindow = mainWindowController?.window,
-       settingsWindow.frame.isEmpty {
+    if mainWindowController?.window != nil, settingsWindow.frame.isEmpty {
       settingsWindow.center()
     }
     settingsWindowController?.showWindow(sender)
@@ -386,6 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   @objc
   private func accountActiveChanged() {
+    ArtworkImageLoader.clearCache()
     LoginWindowController.presentLoginIfNeeded()
   }
 
@@ -404,6 +463,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func showQueue(_ sender: Any?) {
     showMainWindow(nil)
     mainWindowController?.mainViewController?.toggleQueuePane()
+  }
+
+  @objc
+  private func sidebarChanged() {
+    MainMenuBuilder.refreshSidebarShortcuts()
   }
 
   /// ⌘1…⌘9: jump to the corresponding sidebar entry.
@@ -550,6 +614,108 @@ extension AppDelegate: NSMenuItemValidation {
       return true
     default:
       return true
+    }
+  }
+}
+
+/// Watch only the active security-scoped folder. Coalesce bursts, never restart the player.
+@MainActor
+final class LocalMusicWatcher: NSObject {
+  static let shared = LocalMusicWatcher()
+  private var stream: FSEventStreamRef?
+  private var account: AccountInfo?
+  private var pending: Task<Void, Never>?
+  private var dirty = Set<String>()
+  private var full = false
+  private var busy = false
+
+  func start() {
+    NotificationCenter.default.addObserver(self, selector: #selector(restart),
+                                           name: .accountActiveChanged, object: nil)
+    NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(restart),
+                                                      name: NSWorkspace.didMountNotification, object: nil)
+    restart()
+  }
+
+  func stop() {
+    pending?.cancel()
+    pending = nil
+    dirty.removeAll()
+    full = false
+    account = nil
+    if let stream {
+      FSEventStreamStop(stream)
+      FSEventStreamInvalidate(stream)
+      FSEventStreamRelease(stream)
+      self.stream = nil
+    }
+  }
+
+  @objc func restart() {
+    stop()
+    let accounts = FmusicKit.shared.storage.settings.accounts
+    guard let info = accounts.active, let credentials = accounts.getSetting(info).read.loginCredentials,
+          credentials.backendApi == .local,
+          let root = try? LocalFolderAccess.shared.activate(credentials: credentials),
+          FileManager.default.isReadableFile(atPath: root.path) else { return }
+    let flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot
+    guard let source = FSEventStreamCreate(nil, { _, _, count, raw, flags, _ in
+      let paths = raw.assumingMemoryBound(to: UnsafePointer<CChar>.self)
+      MainActor.assumeIsolated {
+        for i in 0..<count {
+          LocalMusicWatcher.shared.receive(String(cString: paths[i]), flags[i])
+        }
+      }
+    }, nil, [root.path] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+    0.5, FSEventStreamCreateFlags(flags)) else { return }
+    FSEventStreamSetDispatchQueue(source, .main)
+    guard FSEventStreamStart(source) else {
+      FSEventStreamInvalidate(source)
+      FSEventStreamRelease(source)
+      return
+    }
+    stream = source
+    account = info
+    full = true
+    schedule()
+  }
+
+  private func receive(_ path: String, _ flags: FSEventStreamEventFlags) {
+    let url = URL(fileURLWithPath: path)
+    if flags & UInt32(kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged |
+                      kFSEventStreamEventFlagItemIsDir) != 0 {
+      full = true
+    } else {
+      guard ["flac","mp3","m4a","mp4","aac","wav","aiff","aif","ogg","oga","opus",
+             "jpg","jpeg","png","lrc","yrc","qrc","krc"].contains(url.pathExtension.lowercased()) else { return }
+      dirty.insert(url.deletingLastPathComponent().standardizedFileURL.path)
+    }
+    schedule()
+  }
+
+  private func schedule() {
+    pending?.cancel()
+    pending = Task {
+      do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+      pending = nil
+      let kit = FmusicKit.shared
+      guard let info = account, kit.storage.settings.accounts.active == info else { return }
+      if busy || LibraryResyncService.isSyncing(info) { schedule(); return }
+      guard !LibraryResyncService.needsResume(info) else { return }
+      busy = true
+      defer { busy = false }
+      let folders = full ? nil : dirty
+      full = false
+      dirty.removeAll()
+      do {
+        try await LocalFolderChanges.$directories.withValue(folders) {
+          try await kit.getMeta(info).librarySyncer.syncInitial(statusNotifyier: nil)
+        }
+        if account == info { NotificationCenter.default.post(name: .librarySongsSynced, object: nil) }
+      } catch {
+        full = true
+        os_log("Local music folder update interrupted", type: .error)
+      }
     }
   }
 }

@@ -47,7 +47,7 @@ let package = Package(
         .product(name: "vorbis", package: "vorbis-binary-xcframework"),
       ],
       path: "AudioStreaming",
-      exclude: ["AudioStreaming.h", "Streaming/OggVorbis", "Info.plist"]
+      exclude: ["AudioStreaming.h", "Info.plist"]
     ),
   ]
 )

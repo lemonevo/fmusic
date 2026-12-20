@@ -191,9 +191,12 @@ extension PlayerData: PlayerStatusPersistent {
   }
 
   func setShuffle(_ newValue: Bool) {
+    guard playerMode == .music, newValue != isShuffle else { return }
+    // During an insertion the cursor still refers to the interrupted context.
+    let anchor = currentMusicIndex >= 0 ? activeMusicQueue.getPlayable(at: currentMusicIndex) : nil
     if newValue {
       shuffledContextPlaylist.shuffle()
-      if let curPlayable = currentItem,
+      if let curPlayable = anchor,
          let indexOfCurrentItemInShuffledPlaylist = shuffledContextPlaylist
          .getFirstIndex(playable: curPlayable) {
         shuffledContextPlaylist.movePlaylistItem(
@@ -203,7 +206,7 @@ extension PlayerData: PlayerStatusPersistent {
         setCurrentIndex(0)
       }
     } else {
-      if let curPlayable = currentItem,
+      if let curPlayable = anchor,
          let indexOfCurrentItemInNormalPlaylist = contextPlaylist
          .getFirstIndex(playable: curPlayable) {
         setCurrentIndex(indexOfCurrentItemInNormalPlaylist)

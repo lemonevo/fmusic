@@ -82,12 +82,20 @@ public struct LibrarySyncProgress: Sendable, Equatable {
 
 /// Bridges the `SyncCallbacks` notifications of a library syncer (which may be called from
 /// any thread) to a `@MainActor` progress handler.
-private final class LibrarySyncProgressBridge: SyncCallbacks, @unchecked Sendable {
+final class LibrarySyncProgressBridge: SyncCallbacks, @unchecked Sendable {
+  @MainActor var batchSaved: (() -> Void)?
   private let handler: @MainActor (LibrarySyncProgress) -> Void
   private var phase: LibrarySyncProgress.Phase = .preparing
   private var parsedObjectCount = 0
   private var totalCount = 0
   private var lastPublishedFraction = -1.0
+  @MainActor private var finished = false
+
+  @MainActor
+  func finish(success: Bool) {
+    finished = true
+    if success { handler(LibrarySyncProgress(phase: .finished)) }
+  }
 
   init(handler: @escaping @MainActor (LibrarySyncProgress) -> Void) {
     self.handler = handler
@@ -107,16 +115,22 @@ private final class LibrarySyncProgressBridge: SyncCallbacks, @unchecked Sendabl
   }
 
   nonisolated func notifyParsedObject(ofType parsedObjectType: ParsedObjectType) {
+    notifyParsedObjects(ofType: parsedObjectType, count: 1)
+  }
+
+  nonisolated func notifyParsedObjects(ofType parsedObjectType: ParsedObjectType, count: Int) {
+    guard count > 0 else { return }
     Task { @MainActor in
       // Ignore stale notifications of an object type that was already finished.
       guard LibrarySyncProgress.Phase(parsedObjectType) == phase else { return }
-      parsedObjectCount += 1
+      parsedObjectCount += count
       // Thousands of objects are parsed per sync; only publish when the visible progress
       // actually changed so the main thread is not flooded.
       let fraction = totalCount > 0
         ? Double(parsedObjectCount) / Double(totalCount)
         : 0
       guard lastPublishedFraction < 0 ||
+        (totalCount == 0 && (parsedObjectCount == 6 || parsedObjectCount.isMultiple(of: 50))) ||
         fraction - lastPublishedFraction >= 0.002 ||
         parsedObjectCount == totalCount
       else { return }
@@ -127,6 +141,7 @@ private final class LibrarySyncProgressBridge: SyncCallbacks, @unchecked Sendabl
 
   @MainActor
   private func publish() {
+    guard !finished else { return }
     handler(LibrarySyncProgress(
       phase: phase,
       parsedObjectCount: parsedObjectCount,
@@ -190,6 +205,20 @@ private final class SyncContinuationBox: @unchecked Sendable {
 /// The service only talks to public `fmusicKit` APIs and contains no UIKit/AppKit code.
 @MainActor
 public final class LibraryResyncService {
+  // Login and Settings each own a service, but must not reset the same manager twice.
+  private static func importKey(_ info: AccountInfo) -> String { "fmusic.import.pending." + info.ident }
+
+  public static func needsResume(_ info: AccountInfo) -> Bool {
+    UserDefaults.standard.bool(forKey: importKey(info)) && !activeAccounts.contains(info)
+  }
+
+  public static func isSyncing(_ info: AccountInfo) -> Bool { activeAccounts.contains(info) }
+
+  private static var activeAccounts = Set<AccountInfo>()
+  private struct AlreadySyncing: LocalizedError {
+    var errorDescription: String? { L10n.tr("A library sync is already in progress.") }
+  }
+
   private let fmusicKit: FmusicKit
   private let log = OSLog(subsystem: "fmusic", category: "LibraryResyncService")
 
@@ -209,15 +238,15 @@ public final class LibraryResyncService {
   /// - Parameters:
   ///   - accountInfo: account whose library should be resynced.
   ///   - progress: called on the main actor with status and fraction updates. The final
-  ///     callback has `phase == .finished`.
+  ///     callback on success has `phase == .finished`.
   /// - Throws: the underlying sync error (for example a network error). The app state is
   ///   restored (managers restarted, player usable) even when the sync fails, so callers can
-  ///   simply show an error alert. Cancelling the surrounding task is safe as well and
-  ///   mirrors the Catalyst app's "Skip Sync": the call returns `CancellationError`
-  ///   immediately, the managers are restarted at once and the indexer finishes in the
-  ///   background (no downloaded song or playback data is ever deleted).
+  ///   simply show an error alert. WebDAV waits for cancellation to unwind before
+  ///   restarting managers. Other backends retain their skip-sync behavior.
   public func resyncLibrary(
     accountInfo: AccountInfo,
+    batchSaved: (@MainActor () -> Void)? = nil,
+    recovering: Bool = false,
     progress: @escaping @MainActor (LibrarySyncProgress) -> Void
   ) async throws {
     let storage = fmusicKit.storage
@@ -227,33 +256,41 @@ public final class LibraryResyncService {
     guard storage.settings.accounts.getSetting(accountInfo).read.loginCredentials != nil
     else { throw BackendError.noCredentials }
 
+    try Task.checkCancellation()
+    guard Self.activeAccounts.insert(accountInfo).inserted else { throw AlreadySyncing() }
+    defer { Self.activeAccounts.remove(accountInfo) }
+
     os_log("Resync library started", log: log, type: .info)
     progress(LibrarySyncProgress(phase: .preparing))
 
-    // 1. Stop all background work of this account and drop the cached managers, exactly
-    //    like the initial-login sync does before it starts from a clean state.
-    if let meta = fmusicKit.allActiveMetas[accountInfo] {
-      meta.stopManager()
-    }
-    fmusicKit.resetMeta(accountInfo)
+    if batchSaved != nil { UserDefaults.standard.set(true, forKey: Self.importKey(accountInfo)) }
+    // Recovery may start after the user has already pressed Play.
+    if !recovering {
+      // 1. Stop all background work of this account and drop the cached managers, exactly
+      //    like the initial-login sync does before it starts from a clean state.
+      if let meta = fmusicKit.allActiveMetas[accountInfo] {
+        meta.stopManager()
+      }
+      fmusicKit.resetMeta(accountInfo)
 
-    // 2. A sync needs the network.
-    if storage.settings.user.isOfflineMode {
-      storage.settings.user.isOfflineMode = false
-      notificationHandler.post(name: .offlineModeChanged, object: nil, userInfo: nil)
-    }
+      // 2. A sync needs the network.
+      if storage.settings.user.isOfflineMode {
+        storage.settings.user.isOfflineMode = false
+        notificationHandler.post(name: .offlineModeChanged, object: nil, userInfo: nil)
+      }
 
-    // The Catalyst app behaves like a fresh install for a single-account setup: the library
-    // is marked unsynced until the resync finished. Keep this in sync with `SyncVC`.
-    if storage.settings.accounts.allAccounts.count <= 1 {
-      storage.settings.app.isLibrarySynced = false
-      player.stop()
-    }
+      // The Catalyst app behaves like a fresh install for a single-account setup: the library
+      // is marked unsynced until the resync finished. Keep this in sync with `SyncVC`.
+      if storage.settings.accounts.allAccounts.count <= 1 {
+        storage.settings.app.isLibrarySynced = false
+        player.stop()
+      }
 
-    // 3. Detach the player from the account before the library is re-indexed. Downloaded
-    //    files and playback data on disk are intentionally not touched.
-    let account = storage.main.library.getAccount(info: accountInfo)
-    player.logout(account: account)
+      // 3. Detach the player from the account before the library is re-indexed. Downloaded
+      //    files and playback data on disk are intentionally not touched.
+      let account = storage.main.library.getAccount(info: accountInfo)
+      player.logout(account: account)
+    }
 
     let eventLogger = fmusicKit.eventLogger
     let previousSuppressAlerts = eventLogger.supressAlerts
@@ -284,18 +321,33 @@ public final class LibraryResyncService {
     }
 
     let bridge = LibrarySyncProgressBridge(handler: progress)
+    if let batchSaved {
+      bridge.batchSaved = { [weak meta] in
+        guard let meta, self.fmusicKit.allActiveMetas[accountInfo] === meta,
+              storage.settings.accounts.allAccounts.contains(accountInfo) else { return }
+        batchSaved()
+        notificationHandler.post(name: .librarySongsSynced, object: nil, userInfo: nil)
+      }
+    }
+    var completed = false
+    defer { bridge.batchSaved = nil; bridge.finish(success: completed) }
     var syncError: Error?
     do {
-      try await waitForInitialSync(
-        meta: meta,
-        accountInfo: accountInfo,
-        bridge: bridge,
-        storage: storage,
-        notificationHandler: notificationHandler
-      )
+      if meta.backendApi.selectedApi == .webdav {
+        try await meta.librarySyncer.syncInitial(statusNotifyier: bridge)
+        try Task.checkCancellation()
+      } else {
+        try await waitForInitialSync(meta: meta, bridge: bridge)
+      }
     } catch {
-      syncError = error
-      let isCancelled = error is CancellationError || Task.isCancelled
+      syncError = Task.isCancelled ? CancellationError() : error
+    }
+
+    // Logout can remove credentials and replace the manager while the scan is awaiting IO.
+    guard fmusicKit.allActiveMetas[accountInfo] === meta,
+          storage.settings.accounts.allAccounts.contains(accountInfo) else { throw CancellationError() }
+    if let error = syncError {
+      let isCancelled = error is CancellationError
       storage.settings.accounts.updateSetting(accountInfo) { accountSettings in
         accountSettings.initialSyncCompletionStatus = isCancelled ? .skipped : .aborted
       }
@@ -312,51 +364,34 @@ public final class LibraryResyncService {
           displayPopup: false
         )
       }
+    } else {
+      storage.settings.accounts.updateSetting(accountInfo) { $0.initialSyncCompletionStatus = .completed }
     }
 
     // 4. Put the app back into its normal working state. This also runs after a failed or
     //    cancelled sync so the user is never left with stopped background managers
     //    (mirrors Catalyst `SyncVC.finishSync()`).
-    storage.settings.app.librarySyncVersion = .newestVersion
+    if syncError == nil { storage.settings.app.librarySyncVersion = .newestVersion }
     storage.settings.app.isLibrarySynced = true
-    meta.startManagerAfterSync(player: player)
+    if syncError == nil { UserDefaults.standard.removeObject(forKey: Self.importKey(accountInfo)) }
+    if !recovering { meta.startManagerAfterSync(player: player) }
     notificationHandler.post(name: .librarySongsSynced, object: nil, userInfo: nil)
-    progress(LibrarySyncProgress(phase: .finished))
 
+    completed = syncError == nil
     os_log("Resync library finished", log: log, type: .info)
     if let syncError {
       throw syncError
     }
   }
 
-  /// Runs the indexer in an unstructured task and waits for it, unless the caller's task is
-  /// cancelled first.
-  ///
-  /// The library indexers are not cancellation-aware (they only write their result at the
-  /// very end and must not be interrupted half way), so cancelling must not stop them. This
-  /// mirrors the Catalyst app's "Skip Sync": the caller returns immediately and restores the
-  /// app state, while the indexer finishes in the background and updates the library. The
-  /// indexer's completion also marks the account as synced and notifies open windows, so a
-  /// skipped resync still converges to a complete library.
-  private func waitForInitialSync(
-    meta: MetaManager,
-    accountInfo: AccountInfo,
-    bridge: SyncCallbacks,
-    storage: PersistentStorage,
-    notificationHandler: EventNotificationHandler
-  ) async throws {
+  /// Legacy indexers can outlive a skipped sync. Only the owning service publishes completion.
+  private func waitForInitialSync(meta: MetaManager, bridge: SyncCallbacks) async throws {
     let box = SyncContinuationBox()
-    Task { @MainActor in
+    let worker = Task { @MainActor in
       do {
+        try Task.checkCancellation()
         try await meta.librarySyncer.syncInitial(statusNotifyier: bridge)
-        // The caller may have cancelled (and even logged the account out) while the
-        // indexer was finishing in the background; only update settings that still exist.
-        if storage.settings.accounts.allAccounts.contains(accountInfo) {
-          storage.settings.accounts.updateSetting(accountInfo) { accountSettings in
-            accountSettings.initialSyncCompletionStatus = .completed
-          }
-          notificationHandler.post(name: .librarySongsSynced, object: nil, userInfo: nil)
-        }
+        try Task.checkCancellation()
         box.resume(with: .success(()))
       } catch {
         box.resume(with: .failure(error))
@@ -367,6 +402,7 @@ public final class LibraryResyncService {
         box.install(continuation)
       }
     } onCancel: {
+      worker.cancel()
       box.resume(with: .failure(CancellationError()))
     }
   }
@@ -382,29 +418,31 @@ public final class LibraryResyncService {
   ///
   /// - Note: When this was the last account `app.isLibrarySynced` is reset, so the next launch
   ///   behaves like a fresh install and asks for login again.
-  public func logout(accountInfo: AccountInfo) {
+  public func logout(accountInfo: AccountInfo) throws {
     let storage = fmusicKit.storage
     let player = fmusicKit.player
     let notificationHandler = fmusicKit.notificationHandler
 
+    let wasLastAccount = storage.settings.accounts.allAccounts.count <= 1
+    try storage.settings.persistLogout(accountInfo)
     os_log("Logout account started", log: log, type: .info)
+    UserDefaults.standard.removeObject(forKey: Self.importKey(accountInfo))
+    OfflineDownloads.shared.removeAccount(accountInfo)
+    WebDAVLibraryIndexer.cancelIndexing(for: accountInfo)
+    LocalLibraryIndexer.cancelIndexing(for: accountInfo)
 
     if let meta = fmusicKit.allActiveMetas[accountInfo] {
       meta.stopManager()
     }
     fmusicKit.resetMeta(accountInfo)
 
-    if storage.settings.accounts.allAccounts.count <= 1 {
+    if wasLastAccount {
       player.stop()
     }
 
     // Delete the account's downloaded songs, podcast episodes, artwork and lyrics. The
     // original music files on the source are not touched.
     CacheFileManager.shared.deleteAccountCache(accountInfo: accountInfo)
-
-    // Reset the login credentials. The library objects stay in the database, so a later
-    // login of the same account reuses them.
-    storage.settings.accounts.logout(accountInfo)
 
     let account = storage.main.library.getAccount(info: accountInfo)
     player.logout(account: account)

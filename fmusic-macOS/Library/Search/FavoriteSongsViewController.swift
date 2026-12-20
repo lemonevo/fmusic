@@ -33,7 +33,31 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
   private let tableView = InteractiveTableView()
   private let scrollView = NSScrollView()
 
+  private var list: ListeningList?
   private var songs: [Song] = []
+
+  static func open(_ list: ListeningList) {
+    let controller = FavoriteSongsViewController()
+    controller.list = list
+    MainViewController.current?.push(controller, title: list.rawValue)
+  }
+
+  static func installPicker(on root: NSView, beside title: NSTextField) {
+    let picker = NSPopUpButton(frame: .zero, pullsDown: true)
+    picker.addItem(withTitle: "智能播放列表")
+    for rule in ListeningList.allCases {
+      if rule == .frequent { picker.menu?.addItem(.separator()) }
+      picker.menu?.addItem(LibraryCommand(rule.rawValue) { open(rule) })
+    }
+    picker.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(picker)
+    NSLayoutConstraint.activate([
+      picker.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
+      picker.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+      title.trailingAnchor.constraint(lessThanOrEqualTo: picker.leadingAnchor, constant: -8),
+    ])
+  }
+
   private var reloadGeneration = 0
 
   private enum Column {
@@ -50,6 +74,7 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
     let root = NSView()
     root.wantsLayer = true
 
+    if let list { titleLabel.stringValue = list.rawValue }
     titleLabel.font = MacTheme.largeTitleFont
     titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -108,6 +133,10 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
       name: .accountActiveChanged,
       object: nil
     )
+    if list != nil {
+      NotificationCenter.default.addObserver(self, selector: #selector(reloadSongs),
+                                             name: ListeningList.changed, object: nil)
+    }
     reloadSongs()
   }
 
@@ -162,7 +191,12 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
     artistColumn.minWidth = 80
 
     let albumColumn = NSTableColumn(identifier: Column.album)
-    albumColumn.title = L10n.tr("Album")
+    switch list {
+    case .frequent: albumColumn.title = "累计播放"
+    case .added, .unheard: albumColumn.title = "文件日期"
+    case nil: albumColumn.title = L10n.tr("Album")
+    default: albumColumn.title = "上次播放"
+    }
     albumColumn.width = 200
     albumColumn.minWidth = 100
 
@@ -213,6 +247,7 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
     let storage = FmusicKit.shared.storage
     reloadGeneration += 1
     let generation = reloadGeneration
+    let rule = list
     guard let accountInfo = storage.settings.accounts.active else {
       songs = []
       tableView.reloadData()
@@ -227,6 +262,9 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
       let ids = try? await storage.async.performAndGet { companion
         -> [NSManagedObjectID] in
         let account = companion.library.getAccount(managedObjectId: accountID)
+        if let rule {
+          return try rule.songs(in: companion, account: account).map(\.objectID)
+        }
         return companion.library.getFavoriteSongs(for: account).map(\.managedObject.objectID)
       }
       guard generation == self.reloadGeneration,
@@ -237,7 +275,18 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
         .compactMap { Song(managedObject: $0) }
       self.tableView.reloadData()
       self.countLabel.stringValue = self.songs.isEmpty ? "" : "\(self.songs.count)"
-      self.emptyLabel.stringValue = L10n.tr("No Results")
+      if let rule {
+        let detail: String
+        switch rule {
+        case .frequent: detail = "按累计播放次数排序，最多 100 首"
+        case .added: detail = "按来源文件日期排序，最多 100 首"
+        case .unheard: detail = "尚无播放记录"
+        case .forgotten: detail = "上次播放已超过 30 天"
+        default: detail = "按上次播放排序，每首歌曲只显示一次"
+        }
+        self.countLabel.stringValue = "\(self.songs.count) 首 · " + detail
+      }
+      self.emptyLabel.stringValue = ids == nil ? "无法加载歌曲" : L10n.tr("No Results")
       self.emptyLabel.isHidden = !self.songs.isEmpty
     }
   }
@@ -253,43 +302,19 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
   private func play(row: Int) {
     guard row >= 0, row < songs.count else { return }
     FmusicKit.shared.player.play(context: PlayContext(
-      name: L10n.tr("Favorite Songs"),
+      name: titleLabel.stringValue,
       index: row,
       playables: songs
     ))
   }
 
   private func makeMenu(for row: Int) -> NSMenu? {
-    guard row >= 0, row < songs.count else { return nil }
-    let menu = NSMenu()
-    let playItem = NSMenuItem(
-      title: L10n.tr("Play"),
-      action: #selector(menuPlaySong(_:)),
-      keyEquivalent: ""
-    )
-    playItem.target = self
-    playItem.tag = row
-    menu.addItem(playItem)
-    let queueItem = NSMenuItem(
-      title: L10n.tr("Add to Queue"),
-      action: #selector(menuQueueSong(_:)),
-      keyEquivalent: ""
-    )
-    queueItem.target = self
-    queueItem.tag = row
-    menu.addItem(queueItem)
-    return menu
-  }
-
-  @objc
-  private func menuPlaySong(_ sender: NSMenuItem) {
-    play(row: sender.tag)
-  }
-
-  @objc
-  private func menuQueueSong(_ sender: NSMenuItem) {
-    guard sender.tag >= 0, sender.tag < songs.count else { return }
-    FmusicKit.shared.player.insertUserQueue(playables: [songs[sender.tag]])
+    guard songs.indices.contains(row) else { return nil }
+    let song = songs[row]
+    return LibraryMenu.track(song) { [weak self] in
+      guard let self, let index = songs.firstIndex(of: song) else { return }
+      play(row: index)
+    }
   }
 
   // MARK: - NSTableViewDataSource
@@ -340,9 +365,16 @@ final class FavoriteSongsViewController: NSViewController, NSTableViewDataSource
         alignment: .left
       )
     case Column.album:
+      let value: String
+      switch list {
+      case .frequent: value = "\(song.playCount) 次"
+      case .added, .unheard: value = song.addedDate?.formatted(date: .numeric, time: .omitted) ?? "—"
+      case nil: value = song.album?.name ?? ""
+      default: value = song.lastTimePlayed?.formatted(date: .numeric, time: .shortened) ?? "—"
+      }
       return textCell(
         Column.album,
-        text: song.album?.name ?? "",
+        text: value,
         font: MacTheme.bodyFont,
         color: MacTheme.secondaryTextColor,
         alignment: .left

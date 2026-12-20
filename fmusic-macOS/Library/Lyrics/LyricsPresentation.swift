@@ -24,9 +24,6 @@ import fmusicKit
 /// offsets, current lines and line wrapping are computed.
 @MainActor
 enum LyricsPresentation {
-  /// Matches the original desktop/current-line lead so line switches feel the same.
-  static let leadTime: TimeInterval = 0.25
-
   static func playbackTime(
     elapsed: TimeInterval,
     lyricsOffsetMs: Int,
@@ -34,35 +31,6 @@ enum LyricsPresentation {
   )
     -> TimeInterval {
     elapsed + (Double(lyricsOffsetMs) + Double(userOffsetMs)) / 1_000
-  }
-
-  /// Index of the active lyric line. Returns -1 for empty/unsynced content.
-  static func currentLineIndex(
-    lyrics: StructuredLyrics,
-    elapsed: TimeInterval,
-    userOffsetMs: Int,
-    leadTime: TimeInterval = 0
-  )
-    -> Int {
-    guard lyrics.synced, !lyrics.line.isEmpty else { return -1 }
-    let position = max(
-      0,
-      playbackTime(
-        elapsed: elapsed,
-        lyricsOffsetMs: lyrics.offset,
-        userOffsetMs: userOffsetMs
-      ) + leadTime
-    )
-    var index = 0
-    for (lineIndex, line) in lyrics.line.enumerated() {
-      guard let start = line.start else { continue }
-      if Double(start) / 1_000 <= position {
-        index = lineIndex
-      } else {
-        break
-      }
-    }
-    return index
   }
 
   static func paragraphStyle(

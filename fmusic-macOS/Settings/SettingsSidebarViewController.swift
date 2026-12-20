@@ -41,14 +41,9 @@ private enum SettingsSearchCatalog {
     // General
     .init(L10n.tr("Language"), .general, keywords: ["language", "语言", "中文", "english"]),
     .init(L10n.tr("Offline Mode"), .general, keywords: ["offline", "离线"]),
-    .init(
-      L10n.tr("Prevent Screen Lock"),
-      .general,
-      keywords: ["screen lock", "sleep", "锁屏", "防止屏幕锁定"]
-    ),
 
     // Account
-    .init("URL", .account, keywords: ["server", "服务器", "地址"]),
+    .init(L10n.tr("URL"), .account, keywords: ["server", "服务器", "地址"]),
     .init(L10n.tr("Username"), .account, keywords: ["username", "用户名"]),
     .init(L10n.tr("Backend API"), .account, keywords: ["backend", "api", "后端", "webdav"]),
     .init(
@@ -62,11 +57,6 @@ private enum SettingsSearchCatalog {
     // Playback
     .init(L10n.tr("Crossfade"), .playback, keywords: ["crossfade", "fade", "淡入淡出"]),
     .init(
-      L10n.tr("Auto-cache played tracks and download upcoming ones"),
-      .playback,
-      keywords: ["cache", "download", "缓存", "预下载"]
-    ),
-    .init(
       L10n.tr("Song Playback Resume"),
       .playback,
       keywords: ["resume", "续播", "记忆播放"]
@@ -77,24 +67,14 @@ private enum SettingsSearchCatalog {
       .playback,
       keywords: ["autoplay", "instant mix", "自动播放"]
     ),
-    .init(
-      L10n.tr("Music Player Skip Buttons"),
-      .playback,
-      keywords: ["skip", "快进", "快退"]
-    ),
-    .init(
-      L10n.tr("Disable Player Shuffle Button"),
-      .playback,
-      keywords: ["shuffle", "random", "随机", "随机播放"]
-    ),
 
     // Audio & Effects
     .init(
       L10n.tr("Enable ReplayGain"),
-      .equalizer,
+      .playback,
       keywords: ["replaygain", "loudness", "响度"]
     ),
-    .init(L10n.tr("Equalizer"), .equalizer, keywords: ["equalizer", "eq", "均衡器", "音效"]),
+    .init(L10n.tr("Enable Equalizer"), .equalizer, keywords: ["equalizer", "eq", "均衡器", "音效"]),
 
     // Lyrics
     .init(
@@ -184,24 +164,9 @@ private enum SettingsSearchCatalog {
       keywords: ["clean", "evict", "自动清理缓存"]
     ),
     .init(
-      L10n.tr("Clear All Cache"),
+      L10n.tr("Clear Audio Cache"),
       .storage,
       keywords: ["clear", "clean", "delete", "cache", "清理全部缓存", "清空缓存", "删除缓存"]
-    ),
-    .init(
-      L10n.tr("Download all songs in library"),
-      .storage,
-      keywords: ["download all", "全部下载"]
-    ),
-    .init(
-      L10n.tr("Delete downloaded songs"),
-      .storage,
-      keywords: ["delete", "cache", "删除缓存"]
-    ),
-    .init(
-      L10n.tr("Artwork & Cache"),
-      .storage,
-      keywords: ["artwork", "cover", "封面", "缓存"]
     ),
 
     // Library
@@ -209,14 +174,62 @@ private enum SettingsSearchCatalog {
     .init(L10n.tr("Artists"), .library, keywords: ["artists", "艺人"]),
     .init(L10n.tr("Albums"), .library, keywords: ["albums", "专辑"]),
     .init(L10n.tr("Songs"), .library, keywords: ["songs", "歌曲"]),
-    .init(L10n.tr("Synchronization"), .library, keywords: ["sync", "同步"]),
+    .init(L10n.tr("Initial Sync"), .library, keywords: ["sync", "同步"]),
 
     // Support / Developer / About
     .init(L10n.tr("Event Log"), .support, keywords: ["event", "log", "日志", "支持"]),
     .init(L10n.tr("Export log"), .support, keywords: ["export", "log", "导出日志"]),
     .init(L10n.tr("Diagnostics"), .developer, keywords: ["diagnostics", "developer", "诊断", "开发者"]),
     .init(L10n.tr("Version"), .about, keywords: ["version", "about", "版本", "关于"]),
+    .init(L10n.tr("Local Folder"), .account, keywords: ["本地"]),
+    .init(L10n.tr("Choose Folder…"), .account, keywords: ["选择文件夹"]),
+    .init(L10n.tr("Lyrics Offset"), .lyrics, keywords: ["延迟"]),
+    .init(L10n.tr("Progress"), .library, keywords: ["同步"]),
+    .init("版本更新", .about, keywords: ["下载", "升级", "更新日志"]),
+    .init(L10n.tr("Build Number"), .about, keywords: ["版本"]),
+    .init(L10n.tr("Report an issue on GitHub"), .support, keywords: ["反馈"]),
+    .init(L10n.tr("Copy Diagnostics"), .developer, keywords: ["复制"]),
+    .init(L10n.tr("Open Data Folder"), .developer, keywords: ["目录"]),
+    .init("导出曲库备份", .account, keywords: ["备份", "歌单", "历史", "JSON"]),
+    .init("恢复曲库备份", .account, keywords: ["恢复", "导入", "收藏", "JSON"]),
+    .init("同步报告", .account, keywords: ["失败", "重试", "WebDAV"]),
+    .init("上次完整同步", .account, keywords: ["同步时间"]),
+    .init("缓存与离线文件", .storage, keywords: ["路径", "文件位置"]),
+    .init("待切换目录", .storage, keywords: ["取消切换", "缓存目录"]),
+    .init("自动同步", .account, keywords: ["同步"]),
+    .init("修复缺失封面", .account, keywords: ["封面"]),
+    .init("批量补全缺失歌词", .lyrics, keywords: ["歌词"]),
+    .init("更改缓存目录…", .storage, keywords: ["文件位置"]),
+    .init(L10n.tr("Open Artwork Cache Folder"), .storage, keywords: ["封面"]),
+    .init(L10n.tr("Active Equalizer"), .equalizer, keywords: ["预设"]),
+    .init(L10n.tr("Equalizer Editor"), .equalizer, keywords: ["编辑"]),
   ]
+
+  static func items(for page: SettingsPage) -> [SettingsSearchItem] {
+    let candidates = items.filter { $0.page == page }
+    if page == .library && SettingsStore.activeAccount == nil { return [] }
+    if page == .storage {
+      return candidates.filter { item in
+        if item.title == L10n.tr("Open Artwork Cache Folder") { return SettingsStore.activeAccount != nil }
+        if item.title == "待切换目录" { return CacheFileManager.requestedLocation != nil }
+        if item.title == "更改缓存目录…" { return CacheFileManager.requestedLocation == nil }
+        return true
+      }
+    }
+    guard page == .account else { return candidates }
+    guard let account = SettingsStore.activeAccount,
+          let credentials = SettingsStore.activeAccountSetting.loginCredentials else {
+      return candidates.filter { $0.title == L10n.tr("Add Account") }
+    }
+    let hidden = credentials.backendApi == .local
+      ? [L10n.tr("URL"), L10n.tr("Username"), "自动同步"]
+      : [L10n.tr("Local Folder"), L10n.tr("Choose Folder…")]
+    return candidates.filter { item in
+      if item.title == "同步报告" { return credentials.backendApi == .webdav && WebDAVReport.latest(account) != nil }
+      if item.title == "上次完整同步" { return credentials.backendApi == .webdav && WebDAVReport.lastSuccess(account) != nil }
+      return !hidden.contains(item.title)
+    }
+  }
 }
 
 // MARK: - SettingsSidebarViewController
@@ -225,7 +238,7 @@ private enum SettingsSearchCatalog {
 /// search field with item-level grouped results, hover/selection feedback, and grouped rows.
 @MainActor
 final class SettingsSidebarViewController: NSViewController {
-  var onSelectionChanged: ((SettingsPage) -> Void)?
+  var onSelectionChanged: ((SettingsPage, String?) -> Void)?
 
   private enum Row {
     case header(String)
@@ -235,18 +248,7 @@ final class SettingsSidebarViewController: NSViewController {
   }
 
   /// Flat, logical settings list without redundant section headers.
-  private static let orderedPages: [SettingsPage] = [
-    .general,
-    .displayInteraction,
-    .playback,
-    .equalizer,
-    .lyrics,
-    .library,
-    .storage,
-    .account,
-  ]
-
-  private static let rows: [Row] = orderedPages.map(Row.page)
+  private static let rows: [Row] = SettingsPage.categories.map(Row.page)
 
   private let tableView = NSTableView()
   private let scrollView = NSScrollView()
@@ -283,9 +285,6 @@ final class SettingsSidebarViewController: NSViewController {
     tableView.focusRingType = .none
     tableView.dataSource = self
     tableView.delegate = self
-    tableView.target = self
-    tableView.action = #selector(activateSelectedRow)
-    tableView.doubleAction = #selector(activateSelectedRow)
 
     scrollView.documentView = tableView
     scrollView.hasVerticalScroller = true
@@ -410,8 +409,8 @@ final class SettingsSidebarViewController: NSViewController {
   @objc
   private func themeColorChanged() {
     updateSearchContainerAppearance()
-    isUpdatingSelection = true
     tableView.reloadData()
+    if isShowingSearchResults { tableView.deselectAll(nil) }
     isUpdatingSelection = false
     restorePageSelection()
   }
@@ -419,7 +418,7 @@ final class SettingsSidebarViewController: NSViewController {
   // MARK: - Selection
 
   func select(page: SettingsPage) {
-    selectedPage = page
+    selectedPage = page.category
     restorePageSelection()
   }
 
@@ -437,6 +436,17 @@ final class SettingsSidebarViewController: NSViewController {
 
   // MARK: - Search
 
+  func focusSearch() {
+    view.window?.makeFirstResponder(searchField)
+    searchField.selectText(nil)
+  }
+
+  func dismissSearch() -> Bool {
+    guard !searchField.stringValue.isEmpty || searchField.currentEditor() != nil else { return false }
+    clearSearch()
+    return true
+  }
+
   @objc
   private func searchChanged() {
     refreshRows()
@@ -453,6 +463,7 @@ final class SettingsSidebarViewController: NSViewController {
     let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     clearButton.isHidden = query.isEmpty
     guard force || query != lastSearchQuery else { return }
+    isUpdatingSelection = true
     lastSearchQuery = query
     isShowingSearchResults = !query.isEmpty
     if query.isEmpty {
@@ -461,24 +472,29 @@ final class SettingsSidebarViewController: NSViewController {
     } else {
       tableView.allowsEmptySelection = true
       var groups: [(page: SettingsPage, items: [SettingsSearchItem])] = []
-      for page in SettingsPage.allCases {
-        let pageItems = SettingsSearchCatalog.items.filter { $0.page == page }
+      for page in SettingsPage.categories {
+        let pageItems = page.sections.flatMap { SettingsSearchCatalog.items(for: $0) }
         let matches: [SettingsSearchItem]
-        if page.title.localizedStandardContains(query) {
-          matches = pageItems.isEmpty ? [SettingsSearchItem(page.title, page)] : pageItems
+        if page.categoryTitle.localizedStandardContains(query) {
+          matches = pageItems
         } else {
           matches = pageItems.filter { item in
-            item.title.localizedStandardContains(query) ||
+            item.page.title.localizedStandardContains(query) ||
+              item.title.localizedStandardContains(query) ||
               item.keywords.contains { $0.localizedStandardContains(query) }
           }
         }
         if !matches.isEmpty {
-          groups.append((page, matches))
+          let ranked = matches.sorted {
+            $0.title.localizedCaseInsensitiveCompare(query) == .orderedSame &&
+              $1.title.localizedCaseInsensitiveCompare(query) != .orderedSame
+          }
+          groups.append((page, ranked))
         }
       }
       // Pages whose own title matches lead the results.
-      let pageMatches = groups.filter { $0.page.title.localizedStandardContains(query) }
-      let itemMatches = groups.filter { !$0.page.title.localizedStandardContains(query) }
+      let pageMatches = groups.filter { $0.page.categoryTitle.localizedStandardContains(query) }
+      let itemMatches = groups.filter { !$0.page.categoryTitle.localizedStandardContains(query) }
       let ordered = pageMatches + itemMatches
 
       if ordered.isEmpty {
@@ -486,22 +502,22 @@ final class SettingsSidebarViewController: NSViewController {
       } else {
         var rows: [Row] = []
         for (index, group) in ordered.enumerated() {
-          rows.append(.header(group.page.title))
+          rows.append(.header(group.page.categoryTitle))
           rows.append(contentsOf: group.items.map(Row.searchResult))
           if index < ordered.count - 1 { rows.append(.spacer) }
         }
         filteredRows = rows
       }
     }
-    isUpdatingSelection = true
     tableView.reloadData()
+    if isShowingSearchResults { tableView.deselectAll(nil) }
     isUpdatingSelection = false
     restorePageSelection()
   }
 
   private func openSearchResult(_ item: SettingsSearchItem) {
-    selectedPage = item.page
-    onSelectionChanged?(item.page)
+    selectedPage = item.page.category
+    onSelectionChanged?(item.page, item.title)
     searchField.stringValue = ""
     refreshRows(force: true)
     view.window?.makeFirstResponder(tableView)
@@ -514,21 +530,6 @@ final class SettingsSidebarViewController: NSViewController {
         openSearchResult(item)
         return
       }
-    }
-  }
-
-  @objc
-  private func activateSelectedRow() {
-    let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
-    guard row >= 0, row < filteredRows.count else { return }
-    switch filteredRows[row] {
-    case let .page(page):
-      selectedPage = page
-      onSelectionChanged?(page)
-    case let .searchResult(item):
-      openSearchResult(item)
-    case .header, .spacer:
-      break
     }
   }
 }
@@ -590,7 +591,7 @@ extension SettingsSidebarViewController: NSTableViewDataSource {
           supportsDragHandle: false
         )
       cell.identifier = cellIdentifier
-      cell.configure(symbolName: page.symbolName, title: page.title)
+      cell.configure(symbolName: page.symbolName, title: page.categoryTitle)
       return cell
     case let .searchResult(item):
       let cell = tableView.makeView(withIdentifier: searchResultIdentifier, owner: self)
@@ -613,8 +614,8 @@ extension SettingsSidebarViewController: NSTableViewDelegate {
     guard row >= 0, row < filteredRows.count else { return }
     switch filteredRows[row] {
     case let .page(page):
-      selectedPage = page
-      onSelectionChanged?(page)
+      selectedPage = page.category
+      onSelectionChanged?(page, nil)
     case let .searchResult(item):
       openSearchResult(item)
     case .header, .spacer:

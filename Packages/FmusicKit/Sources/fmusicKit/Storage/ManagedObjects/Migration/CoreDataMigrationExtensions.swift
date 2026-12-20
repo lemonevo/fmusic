@@ -19,7 +19,7 @@ extension NSManagedObjectModel {
 extension NSManagedObjectModel {
   // MARK: - Resource
 
-  static func managedObjectModel(forResource resource: String) -> NSManagedObjectModel {
+  static func managedObjectModel(forResource resource: String) throws -> NSManagedObjectModel {
     let resourceBundle = FmusicKitResources.bundle
     let subdirectory = "fmusic.momd"
 
@@ -38,11 +38,11 @@ extension NSManagedObjectModel {
     )
 
     guard let url = omoURL ?? momURL else {
-      fatalError("unable to find model in bundle")
+      throw CocoaError(.fileNoSuchFile)
     }
 
     guard let model = NSManagedObjectModel(contentsOf: url) else {
-      fatalError("unable to load model in bundle")
+      throw CocoaError(.fileReadCorruptFile)
     }
 
     return model
@@ -52,38 +52,16 @@ extension NSManagedObjectModel {
 extension NSPersistentStoreCoordinator {
   // MARK: - Destroy
 
-  static func destroyStore(at storeURL: URL) {
-    do {
-      let persistentStoreCoordinator =
-        NSPersistentStoreCoordinator(managedObjectModel: NSManagedObjectModel())
-      try persistentStoreCoordinator.destroyPersistentStore(
-        at: storeURL,
-        ofType: NSSQLiteStoreType,
-        options: nil
-      )
-    } catch {
-      fatalError("failed to destroy persistent store at \(storeURL), error: \(error)")
-    }
+  static func destroyStore(at url: URL) throws {
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: NSManagedObjectModel())
+    try coordinator.destroyPersistentStore(at: url, ofType: NSSQLiteStoreType, options: nil)
   }
 
-  // MARK: - Replace
-
-  static func replaceStore(at targetURL: URL, withStoreAt sourceURL: URL) {
-    do {
-      let persistentStoreCoordinator =
-        NSPersistentStoreCoordinator(managedObjectModel: NSManagedObjectModel())
-      try persistentStoreCoordinator.replacePersistentStore(
-        at: targetURL,
-        destinationOptions: nil,
-        withPersistentStoreFrom: sourceURL,
-        sourceOptions: nil,
-        ofType: NSSQLiteStoreType
-      )
-    } catch {
-      fatalError(
-        "failed to replace persistent store at \(targetURL) with \(sourceURL), error: \(error)"
-      )
-    }
+  static func replaceStore(at target: URL, withStoreAt source: URL) throws {
+    let coordinator = NSPersistentStoreCoordinator(managedObjectModel: NSManagedObjectModel())
+    try coordinator.replacePersistentStore(at: target, destinationOptions: nil,
+                                           withPersistentStoreFrom: source, sourceOptions: nil,
+                                           ofType: NSSQLiteStoreType)
   }
 
   // MARK: - Meta
@@ -94,20 +72,5 @@ extension NSPersistentStoreCoordinator {
       at: storeURL,
       options: nil
     )
-  }
-
-  // MARK: - Add
-
-  func addPersistentStore(at storeURL: URL, options: [AnyHashable: Any]) -> NSPersistentStore {
-    do {
-      return try addPersistentStore(
-        ofType: NSSQLiteStoreType,
-        configurationName: nil,
-        at: storeURL,
-        options: options
-      )
-    } catch {
-      fatalError("failed to add persistent store to coordinator, error: \(error)")
-    }
   }
 }

@@ -17,6 +17,7 @@
 //
 
 import AppKit
+import UniformTypeIdentifiers
 import fmusicKit
 
 /// 账户: information about the active account plus the two destructive account actions.
@@ -29,6 +30,7 @@ import fmusicKit
 ///   app to the "not logged in" state.
 @MainActor
 final class AccountSettingsViewController: SettingsPageViewController {
+  var transferring = false
   private let service = LibraryResyncService()
   private var resyncTask: Task<Void, Never>?
   private var resyncProgressViewController: LibraryResyncProgressViewController?
@@ -103,22 +105,57 @@ final class AccountSettingsViewController: SettingsPageViewController {
       rows: rows
     )
 
+    var sourceActions = [SettingsButton(title: L10n.tr("Add Account")) {
+      LoginWindowController.presentLogin()
+    }]
     if credentials.backendApi == .local {
-      addButton(title: L10n.tr("Choose Folder…")) { [weak self] in
+      sourceActions.append(SettingsButton(title: L10n.tr("Choose Folder…")) { [weak self] in
         self?.chooseLocalFolder(accountInfo: accountInfo, credentials: credentials)
+      })
+    }
+    addActions(sourceActions)
+    var syncRows = [NSView]()
+    if credentials.backendApi == .webdav {
+      let key = WebDAVSchedule.key(accountInfo)
+      let selection = UserDefaults.standard.integer(forKey: key)
+      syncRows.append(makePopupRow(title: "自动同步", titles: ["关闭", "启动时", "每小时", "每天"],
+                                   selectedIndex: selection) { value in
+        UserDefaults.standard.set(value, forKey: key)
+      })
+      if let date = WebDAVReport.lastSuccess(accountInfo) {
+        syncRows.append(makeValueRow(title: "上次完整同步", value: date.formatted()))
+      }
+      if let report = WebDAVReport.latest(accountInfo) {
+        let summary = report.failures.isEmpty ? "最近一次同步无失败项" : "最近一次同步有 \(report.failures.count) 项失败"
+        syncRows.append(actionRow("同步报告", subtitle: summary, button: "查看…") { [weak self] in
+          self?.showReport(report, info: accountInfo)
+        })
       }
     }
-    addButton(title: L10n.tr("Add Account")) {
-      LoginWindowController.presentLogin()
-    }
-    // Deliberately placed after the information rows: resyncing keeps the account and the
-    // downloaded files, logging out removes them, so Logout is the last (destructive) action.
-    addButton(title: L10n.tr("Resync Library")) { [weak self] in
+    syncRows.append(actionRow(L10n.tr("Resync Library"), button: "同步…") { [weak self] in
       self?.confirmResync()
+    })
+    syncRows.append(actionRow("修复缺失封面", subtitle: "优先读取本机封面，再在线补全。", button: "修复") {
+      Task { @MainActor in
+        let count = await MetadataBackfillService.shared.repairCovers(for: accountInfo)
+        LibraryMenu.message("本机恢复 \(count.local) 张封面，在线补全 \(count.online) 张封面" + (count.details.isEmpty ? "" : "\n" + count.details))
+      }
+    })
+    addSection(header: "同步与维护", rows: syncRows)
+    let export = actionRow("导出曲库备份", button: "导出…") { [weak self] in
+      self?.transfer(accountInfo, importing: false)
     }
-    addButton(title: L10n.tr("Logout")) { [weak self] in
-      self?.confirmLogout()
+    let restore = actionRow("恢复曲库备份", button: "恢复…") { [weak self] in
+      self?.transfer(accountInfo, importing: true)
     }
+    for case let row as SettingsRowView in [export, restore] {
+      (row.control as? NSButton)?.isEnabled = !transferring
+    }
+    addSection(header: transferring ? "正在处理备份…" : "备份与恢复",
+               footer: "仅包含当前来源的收藏、普通歌单和歌曲播放记录。JSON 文件为明文，不包含密码、音频、封面、歌词或设置。恢复前请先同步曲库。",
+               rows: [export, restore])
+    addSection(rows: [actionRow(L10n.tr("Logout"), subtitle: "将移除此账号的本机下载和登录凭据。", button: "退出…",
+                                destructive: true) { [weak self] in self?.confirmLogout() }])
   }
 
   private func chooseLocalFolder(accountInfo: AccountInfo, credentials: LoginCredentials) {
@@ -136,12 +173,14 @@ final class AccountSettingsViewController: SettingsPageViewController {
       do {
         let bookmark = try LocalFolderAccess.createBookmark(for: url)
         var updated = credentials
+        LocalFolderAccess.shared.deactivate(key: credentials.serverUrl)
         updated.localFolderBookmark = bookmark
         updated.localFolderPath = url.path
         SettingsStore.storage.settings.accounts.updateSetting(accountInfo) { setting in
           setting.loginCredentials = updated
         }
         self?.reloadForm()
+        LocalMusicWatcher.shared.restart()
         self?.startResync(accountInfo: accountInfo)
       } catch {
         self?.presentResyncError(error)
@@ -192,7 +231,35 @@ final class AccountSettingsViewController: SettingsPageViewController {
     }
   }
 
-  private func startResync(accountInfo: AccountInfo) {
+  private func showReport(_ report: WebDAVReport, info: AccountInfo) {
+    let alert = NSAlert()
+    alert.messageText = report.partialRetry ? "重试结果" : "WebDAV 同步报告"
+    var lines = [report.finished.formatted(),
+                 "新增 \(report.added) · 更新 \(report.updated) · 移除 \(report.removed) · 跳过 \(report.skipped)",
+                 "歌词 \(report.lyrics) · 封面 \(report.covers) · 失败 \(report.failures.count)"]
+    if report.truncated { lines.append("目录超出扫描上限，请选择更小的音乐目录") }
+    if report.cleanupSkipped { lines.append("本次保留了旧曲库记录") }
+    if !report.heldPaths.isEmpty { lines.append("有 \(report.heldPaths.count) 首歌曲已不在来源中，确认后将重新检查并移除失效记录。") }
+    alert.informativeText = lines.joined(separator: "\n")
+    alert.addButton(withTitle: "关闭")
+    if !report.failures.isEmpty || !report.heldPaths.isEmpty {
+      let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 410, height: 160))
+      let text = NSTextView(frame: scroll.bounds)
+      text.isEditable = false
+      text.isVerticallyResizable = true
+      text.string = (report.failures.map { $0.path + " · " + $0.reason } + report.heldPaths.sorted()).joined(separator: "\n")
+      scroll.documentView = text
+      scroll.hasVerticalScroller = true
+      alert.accessoryView = scroll
+      alert.addButton(withTitle: report.failures.isEmpty ? "确认并重新同步" : "仅重试失败项")
+    }
+    present(alert) { [weak self] result in
+      guard result == .alertSecondButtonReturn, SettingsStore.activeAccount == info else { return }
+      self?.startResync(accountInfo: info, retry: report.failures.isEmpty ? nil : report, approved: report.heldPaths)
+    }
+  }
+
+  private func startResync(accountInfo: AccountInfo, retry: WebDAVReport? = nil, approved: Set<String> = []) {
     guard resyncTask == nil else { return }
 
     let progressViewController = LibraryResyncProgressViewController()
@@ -206,21 +273,26 @@ final class AccountSettingsViewController: SettingsPageViewController {
     presentAsSheet(progressViewController)
 
     let service = service
+    let started = Date()
     resyncTask = Task { @MainActor [weak self] in
       let result: Result<Void, Error>
       do {
-        try await service.resyncLibrary(accountInfo: accountInfo) { [weak self] progress in
-          self?.resyncProgressViewController?.update(progress)
+        try await WebDAVReport.$approved.withValue(approved) {
+          try await WebDAVReport.$retry.withValue(retry) {
+            try await service.resyncLibrary(accountInfo: accountInfo) { [weak self] progress in
+              self?.resyncProgressViewController?.update(progress)
+            }
+          }
         }
         result = .success(())
       } catch {
         result = .failure(error)
       }
-      self?.resyncDidFinish(result)
+      self?.resyncDidFinish(result, info: accountInfo, started: started)
     }
   }
 
-  private func resyncDidFinish(_ result: Result<Void, Error>) {
+  private func resyncDidFinish(_ result: Result<Void, Error>, info: AccountInfo, started: Date) {
     resyncTask = nil
 
     if let progressViewController = resyncProgressViewController {
@@ -234,6 +306,11 @@ final class AccountSettingsViewController: SettingsPageViewController {
     // `.librarySongsSynced` notification the service posts.
     reloadForm()
 
+    if let report = WebDAVReport.latest(info), report.finished >= started,
+       SettingsStore.activeAccount == info {
+      DispatchQueue.main.async { [weak self] in self?.showReport(report, info: info) }
+      return
+    }
     switch result {
     case .success:
       break
@@ -267,7 +344,7 @@ final class AccountSettingsViewController: SettingsPageViewController {
       "Logging out will sign you out of the current account. Your login credentials will be removed, and all downloaded files for this account will be deleted.\n\nDo you want to log out?"
     )
     alert.alertStyle = .critical
-    alert.addButton(withTitle: L10n.tr("Logout"))
+    alert.addButton(withTitle: L10n.tr("Logout")).hasDestructiveAction = true
     alert.addButton(withTitle: L10n.tr("Cancel"))
 
     present(alert) { [weak self] response in
@@ -280,7 +357,11 @@ final class AccountSettingsViewController: SettingsPageViewController {
     // Removes the credentials and the account's downloaded/cached files, stops the
     // background managers, detaches the player and posts `.accountActiveChanged` /
     // `.accountDeleted`, so the main window (song list, sidebar footer) updates itself.
-    service.logout(accountInfo: accountInfo)
+    do { try service.logout(accountInfo: accountInfo) }
+    catch {
+      showSettingsError("未能退出账号", message: error.localizedDescription)
+      return
+    }
     // The page now has to show the "not logged in" state.
     reloadForm()
   }

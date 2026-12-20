@@ -114,20 +114,41 @@ final public class CacheFileManager: Sendable {
 
   // Get the URL to the app container's 'Library' directory.
   private let fmusicLibraryDirectory: URL?
-  // Complete playable directory size
-  nonisolated(unsafe) private var _completePlayableCacheSize: Int64 = 0
-  private let _completePlayableCacheSizeLock = NSLock()
-  nonisolated public var completePlayableCacheSize: Int64 {
-    _completePlayableCacheSizeLock.withLock { _completePlayableCacheSize }
+  private let sizeLock = NSLock()
+  private nonisolated(unsafe) var sizes = [AccountInfo: Int64]()
+  private let playbackLock = NSLock()
+  private nonisolated(unsafe) var playingPaths = Set<String>()
+  private let cleanupLock = NSLock()
+
+  // Size reads stay independent of disk IO. Serialize each account's file mutations
+  // with its size scans, including nested replacement/removal and post-delete recounts.
+  private nonisolated(unsafe) var fileLocks = [AccountInfo: NSRecursiveLock]()
+
+  private func fileLock(for account: AccountInfo) -> NSRecursiveLock {
+    sizeLock.withLock {
+      if let existing = fileLocks[account] { return existing }
+      let lock = NSRecursiveLock()
+      fileLocks[account] = lock
+      return lock
+    }
   }
 
-  // Account playable directory size
-  nonisolated(unsafe) private var _accountPlayableCacheSize = [AccountInfo: Int64]()
-  private let _accountPlayableCacheSizeLock = NSLock()
-  nonisolated public func getPlayableCacheSize(for accountInfo: AccountInfo) -> Int64 {
-    var size = Int64(0)
-    _accountPlayableCacheSizeLock.withLock { size = _accountPlayableCacheSize[accountInfo] ?? 0 }
-    return size
+  public var completePlayableCacheSize: Int64 {
+    sizeLock.withLock { sizes.values.reduce(0, +) }
+  }
+
+  public func getPlayableCacheSize(for accountInfo: AccountInfo) -> Int64 {
+    sizeLock.withLock { sizes[accountInfo] ?? 0 }
+  }
+
+  func protectPlayback(_ paths: [URL]) {
+    let absolute = paths.compactMap { getAbsolutefmusicPath(relFilePath: $0)?.standardizedFileURL.path }
+    playbackLock.withLock { playingPaths = Set(absolute) }
+  }
+
+  /// Use an isolated cache root without starting a background account scan.
+  init(libraryDirectory: URL) {
+    fmusicLibraryDirectory = libraryDirectory
   }
 
   init() {
@@ -142,7 +163,11 @@ final public class CacheFileManager: Sendable {
        ) {
       // Append the bundle identifier to the retrieved URL.
       url.appendPathComponent(bundleIdentifier, isDirectory: true)
-      self.fmusicLibraryDirectory = url
+      if let active = UserDefaults.standard.url(forKey: Self.activeLocationKey) {
+        self.fmusicLibraryDirectory = FileManager.default.fileExists(atPath: active.path) ? active : nil
+      } else {
+        self.fmusicLibraryDirectory = url
+      }
     } else {
       self.fmusicLibraryDirectory = nil
     }
@@ -154,18 +179,17 @@ final public class CacheFileManager: Sendable {
   }
 
   public func recalculatePlayableCacheSizes() {
-    var completeCacheSize = Int64(0)
-    let accounts = getAccounts()
-    for account in accounts {
-      let accountCache = calculatePlayableCacheSize(for: account)
-      _accountPlayableCacheSizeLock.withLock {
-        _accountPlayableCacheSize[account] = accountCache
-      }
-      completeCacheSize += accountCache
-    }
-    _completePlayableCacheSizeLock.withLock {
-      _completePlayableCacheSize = completeCacheSize
-    }
+    for account in getAccounts() { refreshSize(for: account) }
+  }
+
+  @discardableResult
+  func refreshSize(for account: AccountInfo) -> Int64 {
+    let lock = fileLock(for: account)
+    lock.lock()
+    defer { lock.unlock() }
+    let bytes = cacheUsage(for: account).total
+    sizeLock.withLock { sizes[account] = bytes }
+    return bytes
   }
 
   func checkfmusicDirectory() {
@@ -184,17 +208,31 @@ final public class CacheFileManager: Sendable {
   }
 
   public func moveExcludedFromBackupItem(at: URL, to: URL, accountInfo: AccountInfo) throws {
+    let lock = fileLock(for: accountInfo)
+    lock.lock()
+    defer { lock.unlock() }
+    guard accepts(to, for: accountInfo, allowLink: false), !Self.isLink(at),
+          at.standardizedFileURL != to.standardizedFileURL else { throw CocoaError(.fileWriteNoPermission) }
+    if let root = fmusicLibraryDirectory,
+       isFileURLInsideDirectory(fileURL: at, directoryURL: root.appendingPathComponent("accounts")),
+       !accepts(at, for: accountInfo, allowLink: false) { throw CocoaError(.fileWriteNoPermission) }
     let subDir = to.deletingLastPathComponent()
     if createDirectoryIfNeeded(at: subDir) {
       try? markItemAsExcludedFromBackup(at: subDir)
     }
+    let old = accountFileSize(at: to, accountInfo: accountInfo) ?? 0
+    // Stage on the destination volume before replacing a valid copy.
+    let staging = subDir.appendingPathComponent(".incoming-" + UUID().uuidString)
+    try FileManager.default.moveItem(at: at, to: staging)
+    defer { try? FileManager.default.removeItem(at: staging) }
+    try markItemAsExcludedFromBackup(at: staging)
     if FileManager.default.fileExists(atPath: to.path) {
-      try? removeItem(at: to, accountInfo: accountInfo)
+      _ = try FileManager.default.replaceItemAt(to, withItemAt: staging, options: .usingNewMetadataOnly)
+    } else {
+      try FileManager.default.moveItem(at: staging, to: to)
     }
-    try FileManager.default.moveItem(at: at, to: to)
-    try markItemAsExcludedFromBackup(at: to)
-
-    updateCachedDirectorySize(itemUrl: to, isAdded: true, accountInfo: accountInfo)
+    let new = accountFileSize(at: to, accountInfo: accountInfo) ?? 0
+    if new != old { adjustSize(by: new - old, for: accountInfo) }
   }
 
   public func move(from: URL?, to: URL?) throws {
@@ -213,91 +251,63 @@ final public class CacheFileManager: Sendable {
   @discardableResult
   public func createDirectoryIfNeeded(at url: URL) -> Bool {
     guard !FileManager.default.fileExists(atPath: url.path) else { return false }
-    try? FileManager.default.createDirectory(
+    return (try? FileManager.default.createDirectory(
       at: url,
       withIntermediateDirectories: true,
       attributes: [:]
-    )
-    return true
+    )) != nil
   }
 
-  nonisolated private func resetPlayableCacheSize(for accountInfo: AccountInfo) {
-    var newCompleteSize = Int64(0)
-    _accountPlayableCacheSizeLock.withLock {
-      _accountPlayableCacheSize[accountInfo] = 0
-      newCompleteSize = _accountPlayableCacheSize.reduce(0) { $0 + $1.value }
-    }
-    _completePlayableCacheSizeLock.withLock {
-      _completePlayableCacheSize = newCompleteSize
-    }
-  }
-
-  nonisolated private func playableCacheSize(
-    addItemSize itemSize: Int64,
-    to accountInfo: AccountInfo
-  ) {
-    _completePlayableCacheSizeLock.withLock {
-      _completePlayableCacheSize += itemSize
-    }
-    _accountPlayableCacheSizeLock.withLock {
-      _accountPlayableCacheSize[accountInfo] = (_accountPlayableCacheSize[accountInfo] ?? 0) +
-        itemSize
-    }
-  }
-
-  nonisolated private func playableCacheSize(
-    subtractItemSize itemSize: Int64,
-    to accountInfo: AccountInfo
-  ) {
-    _completePlayableCacheSizeLock.withLock {
-      _completePlayableCacheSize -= itemSize
-    }
-    _accountPlayableCacheSizeLock.withLock {
-      _accountPlayableCacheSize[accountInfo] = (_accountPlayableCacheSize[accountInfo] ?? 0) -
-        itemSize
-    }
+  private func adjustSize(by delta: Int64, for account: AccountInfo) {
+    sizeLock.withLock { sizes[account] = max(0, (sizes[account] ?? 0) + delta) }
   }
 
   private func isFileURLInsideDirectory(fileURL: URL, directoryURL: URL) -> Bool {
-    let standardizedFileURL = fileURL.standardizedFileURL
-    var standardizedDirectoryURL = directoryURL.standardizedFileURL
-
-    // Ensure directory URL ends with a slash to prevent false positives
-    if !standardizedDirectoryURL.path.hasSuffix("/") {
-      standardizedDirectoryURL.appendPathComponent("")
-    }
-
-    return standardizedFileURL.path.hasPrefix(standardizedDirectoryURL.path)
+    let directory = directoryURL.standardizedFileURL.path
+    return fileURL.standardizedFileURL.path.hasPrefix(directory.hasSuffix("/") ? directory : directory + "/")
   }
 
   public func removeItem(at itemUrl: URL, accountInfo: AccountInfo) throws {
-    updateCachedDirectorySize(itemUrl: itemUrl, isAdded: false, accountInfo: accountInfo)
+    let lock = fileLock(for: accountInfo)
+    lock.lock()
+    defer { lock.unlock() }
+    guard accepts(itemUrl, for: accountInfo, allowLink: true) else { throw CocoaError(.fileWriteNoPermission) }
+    let size = accountFileSize(at: itemUrl, accountInfo: accountInfo)
     try FileManager.default.removeItem(at: itemUrl)
+    if let size {
+      adjustSize(by: -size, for: accountInfo)
+    }
   }
 
-  private func updateCachedDirectorySize(itemUrl: URL, isAdded: Bool, accountInfo: AccountInfo) {
-    guard let absSongsDir = getOrCreateAbsoluteSongsDirectory(for: accountInfo),
-          let absEpisodesDir = getOrCreateAbsolutePodcastEpisodesDirectory(for: accountInfo),
-          let itemSize = getFileSize(url: itemUrl),
-          isFileURLInsideDirectory(fileURL: itemUrl, directoryURL: absSongsDir) ||
-          isFileURLInsideDirectory(fileURL: itemUrl, directoryURL: absEpisodesDir)
-    else { return }
+  func removeIfUnchanged(_ file: URL, ticket: CacheRemoval, for owner: AccountInfo) throws {
+    let lock = fileLock(for: owner)
+    lock.lock()
+    defer { lock.unlock() }
+    guard accepts(file, for: owner, allowLink: true),
+          ticket == CacheRemoval(file: file, relative: ticket.relative) else { return }
+    try removeItem(at: file, accountInfo: owner)
+  }
 
-    if isAdded {
-      playableCacheSize(addItemSize: itemSize, to: accountInfo)
-    } else {
-      playableCacheSize(subtractItemSize: itemSize, to: accountInfo)
-    }
+  private func accountFileSize(at url: URL, accountInfo: AccountInfo) -> Int64? {
+    guard url.deletingLastPathComponent().lastPathComponent != "offline",
+          let root = getOrCreateAbsoluteAccountDirectory(for: accountInfo),
+          isFileURLInsideDirectory(fileURL: url, directoryURL: root)
+    else { return nil }
+    // URL resource values can retain the previous size across an atomic replacement.
+    let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+    guard attributes?[.type] as? FileAttributeType == .typeRegular else { return nil }
+    return (attributes?[.size] as? NSNumber)?.int64Value
   }
 
   private func getOrCreateSubDirectory(subDirectoryNames: [String]) -> URL? {
     var url: URL? = fmusicLibraryDirectory
     for subDirName in subDirectoryNames {
+      guard Self.validComponent(subDirName) else { return nil }
       url = url?.appendingPathComponent(
         subDirName,
         isDirectory: true
       )
-      guard let url else { continue }
+      guard let url, !Self.isLink(url) else { return nil }
       if createDirectoryIfNeeded(at: url) {
         try? markItemAsExcludedFromBackup(at: url)
       }
@@ -306,12 +316,20 @@ final public class CacheFileManager: Sendable {
   }
 
   public func deleteAccountCache(accountInfo: AccountInfo) {
+    let lock = fileLock(for: accountInfo)
+    lock.lock()
+    defer { lock.unlock() }
     if let absAccountDir = getOrCreateAbsoluteAccountDirectory(for: accountInfo) {
-      try? FileManager.default.removeItem(at: absAccountDir)
+      if (try? FileManager.default.removeItem(at: absAccountDir)) != nil {
+        sizeLock.withLock { sizes[accountInfo] = nil }
+      }
     }
   }
 
   public func deletePlayableCache(accountInfo: AccountInfo) {
+    let lock = fileLock(for: accountInfo)
+    lock.lock()
+    defer { lock.unlock() }
     if let absSongsDir = getOrCreateAbsoluteSongsDirectory(for: accountInfo) {
       try? FileManager.default.removeItem(at: absSongsDir)
     }
@@ -321,17 +339,17 @@ final public class CacheFileManager: Sendable {
     if let absEmbeddedArtworksDir = getOrCreateAbsoluteEmbeddedArtworksDirectory(for: accountInfo) {
       try? FileManager.default.removeItem(at: absEmbeddedArtworksDir)
     }
-    resetPlayableCacheSize(for: accountInfo)
+    refreshSize(for: accountInfo)
   }
 
   public func deleteRemoteArtworkCache(accountInfo: AccountInfo) {
+    let lock = fileLock(for: accountInfo)
+    lock.lock()
+    defer { lock.unlock() }
     if let absArtworksDir = getOrCreateAbsoluteArtworksDirectory(for: accountInfo) {
       try? FileManager.default.removeItem(at: absArtworksDir)
+      refreshSize(for: accountInfo)
     }
-  }
-
-  private func calculatePlayableCacheSize(for accountInfo: AccountInfo) -> Int64 {
-    cacheUsage(for: accountInfo).total
   }
 
   /// Cache footprint of every directory that belongs to an account. Audio and the
@@ -374,10 +392,12 @@ final public class CacheFileManager: Sendable {
   public func makeCacheEvictionPlan(
     for accountInfo: AccountInfo,
     limitBytes: Int64,
-    protectedPaths: Set<String> = []
+    protectedPaths: Set<String> = [],
+    now: Date = Date()
   )
     -> CacheEvictionPlan {
     let usage = cacheUsage(for: accountInfo)
+    let protectedPaths = playbackLock.withLock { playingPaths.union(protectedPaths) }
     guard limitBytes > 0, usage.total > limitBytes else {
       return CacheEvictionPlan(files: [], totalBytes: 0, bytesOverLimit: 0)
     }
@@ -389,14 +409,16 @@ final public class CacheFileManager: Sendable {
       getOrCreateAbsoluteLyricsDirectory(for: accountInfo),
     ].compactMap { $0 }
 
-    let now = Date()
     let recentCutoff = now.addingTimeInterval(-15 * 60)
     var candidates = [(url: URL, date: Date, size: Int64)]()
     for directory in directories {
       candidates.append(contentsOf: evictionCandidates(in: directory))
     }
+    let manualDirectory = getOrCreateAbsoluteLyricsDirectory(for: accountInfo)?
+      .appendingPathComponent("manual").standardizedFileURL.path
     candidates = candidates.filter { candidate in
       let path = candidate.url.standardizedFileURL.path
+      if let manualDirectory, path.hasPrefix(manualDirectory + "/") { return false }
       return !protectedPaths.contains(path) && candidate.date < recentCutoff
     }.sorted { $0.date < $1.date }
 
@@ -414,23 +436,66 @@ final public class CacheFileManager: Sendable {
     )
   }
 
-  /// Applies a previously reviewed plan. Returns the number of removed files.
-  @discardableResult
-  public func applyCacheEvictionPlan(
-    _ plan: CacheEvictionPlan,
-    accountInfo: AccountInfo
-  )
-    -> Int {
-    var removed = 0
-    for url in plan.files {
-      if (try? FileManager.default.removeItem(at: url)) != nil {
-        removed += 1
+  /// Serialize the plan and its application. The player can change tracks during a scan.
+  func cleanCache(
+    for account: AccountInfo, limitBytes: Int64, clearAudio: Bool,
+    library: LibraryStorage, now: Date = Date(), onFailure: (Error) -> Void = { _ in }
+  ) throws -> Int {
+    try cleanupLock.withLock {
+      guard let owner = library.getAccount(ident: account.ident),
+            let root = fmusicLibraryDirectory else { return 0 }
+      let pending = try library.pendingDownloadPaths(for: owner)
+      let files: [URL]
+      if clearAudio {
+        files = [getOrCreateAbsoluteSongsDirectory(for: account),
+                 getOrCreateAbsolutePodcastEpisodesDirectory(for: account),
+                 getOrCreateAbsoluteEmbeddedArtworksDirectory(for: account)]
+          .compactMap { $0 }.flatMap { evictionCandidates(in: $0).map(\.url) }
+      } else {
+        let pendingPaths = Set(pending.map { root.appendingPathComponent($0).standardizedFileURL.path })
+        files = makeCacheEvictionPlan(
+          for: account, limitBytes: limitBytes, protectedPaths: pendingPaths, now: now
+        ).files
       }
+      defer { refreshSize(for: account) }
+      var candidates = [(URL, CacheRemoval)]()
+      let prefix = root.standardizedFileURL.path + "/"
+      let cutoff = now.addingTimeInterval(-900)
+      let lock = fileLock(for: account)
+      for file in files {
+        let path = file.standardizedFileURL.path
+        guard path.hasPrefix(prefix), !pending.contains(String(path.dropFirst(prefix.count))) else { continue }
+        lock.lock()
+        defer { lock.unlock() }
+        guard accepts(file, for: account, allowLink: false),
+              !playbackLock.withLock({ playingPaths.contains(path) }),
+              let values = try? file.resourceValues(forKeys: [.contentAccessDateKey, .contentModificationDateKey]),
+              clearAudio || max(values.contentAccessDate ?? .distantPast,
+                                values.contentModificationDate ?? .distantPast) < cutoff,
+              let ticket = CacheRemoval(file: file, relative: String(path.dropFirst(prefix.count)))
+        else { continue }
+        candidates.append((file, ticket))
+      }
+      guard !candidates.isEmpty else { return 0 }
+      // Cache maintenance runs in a dedicated context. Commit once before
+      // touching disk. An orphan left by an I/O failure is eligible next run.
+      let removed = Set(candidates.map { $0.1.relative })
+      try library.clearRemovedCachePaths(removed, for: owner)
+      try library.commitCacheChanges()
+      var count = 0
+      for (file, ticket) in candidates {
+        lock.lock()
+        defer { lock.unlock() }
+        playbackLock.withLock {
+          guard !playingPaths.contains(file.standardizedFileURL.path),
+                accepts(file, for: account, allowLink: false),
+                ticket == CacheRemoval(file: file, relative: ticket.relative) else { return }
+          do { try FileManager.default.removeItem(at: file); count += 1 }
+          catch { onFailure(error) }
+        }
+      }
+      return count
     }
-    if removed > 0 {
-      recalculatePlayableCacheSizes()
-    }
-    return removed
   }
 
   private func evictionCandidates(in directory: URL)
@@ -438,7 +503,7 @@ final public class CacheFileManager: Sendable {
     guard let enumerator = FileManager.default.enumerator(
       at: directory,
       includingPropertiesForKeys: [
-        .isRegularFileKey,
+        .isRegularFileKey, .isSymbolicLinkKey,
         .fileSizeKey,
         .contentModificationDateKey,
         .contentAccessDateKey,
@@ -449,18 +514,16 @@ final public class CacheFileManager: Sendable {
     var result = [(url: URL, date: Date, size: Int64)]()
     for case let url as URL in enumerator {
       guard let values = try? url.resourceValues(forKeys: [
-        .isRegularFileKey,
+        .isRegularFileKey, .isSymbolicLinkKey,
         .fileSizeKey,
         .contentModificationDateKey,
         .contentAccessDateKey,
       ]),
-        values.isRegularFile == true,
+        values.isRegularFile == true, values.isSymbolicLink != true,
         let size = values.fileSize,
         size > 0
       else { continue }
-      let date = values.contentAccessDate
-        ?? values.contentModificationDate
-        ?? .distantPast
+      let date = max(values.contentAccessDate ?? .distantPast, values.contentModificationDate ?? .distantPast)
       result.append((url, date, Int64(size)))
     }
     return result
@@ -508,7 +571,8 @@ final public class CacheFileManager: Sendable {
   }
 
   public func getRelPath(for account: AccountInfo) -> URL? {
-    Self.accountsDir.appendingPathComponent(account.serverHash)
+    guard Self.validComponent(account.serverHash), Self.validComponent(account.userHash) else { return nil }
+    return Self.accountsDir.appendingPathComponent(account.serverHash)
       .appendingPathComponent(account.userHash)
   }
 
@@ -612,7 +676,13 @@ final public class CacheFileManager: Sendable {
     return accountInfo
   }
 
-  public func createRelPath(forLyricsOf song: Song) -> URL? {
+  func manualLyricsPath(for song: Song) -> URL? {
+    guard let path = createRelPath(forLyricsOf: song, manual: true),
+          fileExits(relFilePath: path) else { return nil }
+    return path
+  }
+
+  public func createRelPath(forLyricsOf song: Song, manual: Bool = false) -> URL? {
     guard let ownerRelFilePath = createRelPath(for: song),
           let account = song.account
     else { return nil }
@@ -627,7 +697,9 @@ final public class CacheFileManager: Sendable {
     let newPath = NSString.path(withComponents: Array(trimmed))
     lyricsRelFilePath = URL(fileURLWithPath: newPath, isDirectory: false)
 
-    return getRelLyricsDirectory(for: account.info)?.appendingPathComponent(lyricsRelFilePath.path)
+    guard let directory = getRelLyricsDirectory(for: account.info) else { return nil }
+    let parent = manual ? directory.appendingPathComponent("manual") : directory
+    return parent.appendingPathComponent(lyricsRelFilePath.path)
   }
 
   public func createRelPath(for playable: AbstractPlayable) -> URL? {
@@ -691,32 +763,110 @@ final public class CacheFileManager: Sendable {
       .appendingPathComponent(embeddedArtworkOwnerRelFilePath.path)
   }
 
+  private static let activeLocationKey = "fmusic.cache.activeDirectory"
+  private static let requestedLocationKey = "fmusic.cache.nextDirectory"
+
+  public static func requestLocation(_ folder: URL?) {
+    if let folder { UserDefaults.standard.set(folder, forKey: requestedLocationKey) }
+    else { UserDefaults.standard.removeObject(forKey: requestedLocationKey) }
+  }
+
+  public static var requestedLocation: URL? {
+    UserDefaults.standard.url(forKey: requestedLocationKey)
+  }
+
+  /// Run before the singleton is constructed. Switch only after a complete copy.
+  public static func prepareLocation() throws {
+    let defaults = UserDefaults.standard
+    let fm = FileManager.default
+    guard let identifier = Bundle.main.bundleIdentifier else { return }
+    let standard = try fm.url(for: .libraryDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      .appendingPathComponent(identifier)
+    let current = defaults.url(forKey: activeLocationKey) ?? standard
+    if current != standard && !fm.isWritableFile(atPath: current.path) { throw CocoaError(.fileReadNoSuchFile) }
+    guard let parent = requestedLocation else { return }
+    let destination = try copyCache(from: current, into: parent)
+    defaults.set(destination, forKey: activeLocationKey)
+    requestLocation(nil)
+  }
+
+  static func copyCache(from source: URL, into parent: URL) throws -> URL {
+    let root = source.resolvingSymlinksInPath().standardizedFileURL.path
+    let folder = parent.resolvingSymlinksInPath().standardizedFileURL.path
+    guard folder != root, !folder.hasPrefix(root + "/") else { throw CocoaError(.fileWriteInvalidFileName) }
+    let destination = parent.appendingPathComponent("fmusic-" + UUID().uuidString, isDirectory: true)
+    try FileManager.default.copyItem(at: source, to: destination)
+    return destination
+  }
+
   public func getfmusicPath() -> String? {
     fmusicLibraryDirectory?.path
   }
 
-  public func getAbsolutefmusicPath(relFilePath: URL) -> URL? {
-    guard let fmusicDir = fmusicLibraryDirectory else { return nil }
-    return fmusicDir.appendingPathComponent(relFilePath.path)
+  private static func validComponent(_ value: String) -> Bool {
+    !value.isEmpty && value != "." && value != ".." && !value.contains("/") && !value.utf8.contains(0)
+  }
+
+  private static func isLink(_ url: URL) -> Bool {
+    (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
+  }
+
+  // Local songs intentionally use leaf symlinks. Never follow a symlinked
+  // parent when mutating a cache, or overwrite a link with downloaded bytes.
+  private func accepts(_ file: URL, for account: AccountInfo, allowLink: Bool) -> Bool {
+    guard file.isFileURL, let root = fmusicLibraryDirectory, let owner = getRelPath(for: account),
+          !file.pathComponents.contains(".."), !file.path.utf8.contains(0) else { return false }
+    let directory = root.appendingPathComponent(owner.path)
+    guard isFileURLInsideDirectory(fileURL: file, directoryURL: directory) else { return false }
+    var parent = root
+    for component in file.pathComponents.dropFirst(root.pathComponents.count).dropLast() {
+      parent.appendPathComponent(component)
+      if Self.isLink(parent) { return false }
+    }
+    if Self.isLink(file) { return allowLink }
+    var directoryFlag: ObjCBool = false
+    return !FileManager.default.fileExists(atPath: file.path, isDirectory: &directoryFlag) || !directoryFlag.boolValue
+  }
+
+  public func getAbsolutefmusicPath(relFilePath: URL, account: AccountInfo? = nil) -> URL? {
+    guard let root = fmusicLibraryDirectory, relFilePath.scheme == nil, relFilePath.host == nil,
+          !relFilePath.path.hasPrefix("/"), !relFilePath.path.isEmpty,
+          relFilePath.pathComponents.allSatisfy(Self.validComponent) else { return nil }
+    let file = root.appendingPathComponent(relFilePath.path)
+    if let account {
+      guard accepts(file, for: account, allowLink: true) else { return nil }
+    } else {
+      var parent = root
+      for component in relFilePath.pathComponents.dropLast() {
+        parent.appendPathComponent(component)
+        if Self.isLink(parent) { return nil }
+      }
+    }
+    return file
   }
 
   public func fileExits(relFilePath: URL) -> Bool {
-    guard let absFilePath = fmusicLibraryDirectory?.appendingPathComponent(relFilePath.path)
-    else { return false }
-    return FileManager.default.fileExists(atPath: absFilePath.path)
+    guard let file = getAbsolutefmusicPath(relFilePath: relFilePath) else { return false }
+    return FileManager.default.fileExists(atPath: file.path)
   }
 
   public func writeDataExcludedFromBackup(data: Data, to: URL, accountInfo: AccountInfo?) throws {
+    let lock = accountInfo.map { fileLock(for: $0) }
+    lock?.lock()
+    defer { lock?.unlock() }
+    if let owner = accountInfo {
+      guard accepts(to, for: owner, allowLink: false) else { throw CocoaError(.fileWriteNoPermission) }
+    }
     let subDir = to.deletingLastPathComponent()
     if createDirectoryIfNeeded(at: subDir) {
       try? markItemAsExcludedFromBackup(at: subDir)
     }
+    let oldSize = accountInfo.flatMap { accountFileSize(at: to, accountInfo: $0) }
     try data.write(to: to, options: [.atomic])
-    try markItemAsExcludedFromBackup(at: to)
-    // account info is nil when written to fmusic directory directly
-    if let accountInfo {
-      updateCachedDirectorySize(itemUrl: to, isAdded: true, accountInfo: accountInfo)
+    if let accountInfo, let newSize = accountFileSize(at: to, accountInfo: accountInfo) {
+      adjustSize(by: newSize - (oldSize ?? 0), for: accountInfo)
     }
+    try markItemAsExcludedFromBackup(at: to)
   }
 
   private func markItemAsExcludedFromBackup(at: URL) throws {
@@ -756,6 +906,7 @@ final public class CacheFileManager: Sendable {
         continue
       }
 
+      if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { continue }
       if isDirectoryResourceValue.isDirectory == true {
         size += directorySize(url: url)
       } else {
@@ -787,5 +938,64 @@ final public class CacheFileManager: Sendable {
           fileSize < maxFileSize
     else { return nil }
     return try? Data(contentsOf: fileURL)
+  }
+}
+
+// Capture the directory entry itself (including dangling links), not its target.
+struct CacheRemoval: Codable, Equatable {
+  let relative: String
+  let inode: UInt64
+  let volume: UInt64
+  let bytes: UInt64
+  let modified: Date
+  let created: Date
+
+  init?(file: URL, relative: String) {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+          let type = attrs[.type] as? FileAttributeType, type == .typeRegular || type == .typeSymbolicLink,
+          let inode = attrs[.systemFileNumber] as? NSNumber,
+          let volume = attrs[.systemNumber] as? NSNumber,
+          let size = attrs[.size] as? NSNumber,
+          let modified = attrs[.modificationDate] as? Date,
+          let created = attrs[.creationDate] as? Date else { return nil }
+    self.relative = relative
+    self.inode = inode.uint64Value
+    self.volume = volume.uint64Value
+    self.bytes = size.uint64Value
+    self.modified = modified
+    self.created = created
+  }
+}
+
+extension CacheFileManager {
+  // Only stale song files are retried across scans. Never accept a journal
+  // entry pointing to an offline copy, artwork or a different account.
+  func finishRemovals(_ pending: [CacheRemoval], for owner: AccountInfo, retaining: Set<String>) {
+    let lock = fileLock(for: owner)
+    lock.lock()
+    defer { lock.unlock() }
+    guard let root = getOrCreateAbsoluteAccountDirectory(for: owner),
+          let songs = getRelSongsDirectory(for: owner) else { return }
+    let journal = root.appendingPathComponent(".pending-song-cleanup.json")
+    guard accepts(journal, for: owner, allowLink: false) else { return }
+    let prior = (try? JSONDecoder().decode([CacheRemoval].self, from: Data(contentsOf: journal))) ?? []
+    guard !pending.isEmpty || !prior.isEmpty else { return }
+    var retry = [CacheRemoval]()
+    for ticket in prior + pending {
+      guard !retaining.contains(ticket.relative),
+            let relative = URL(string: ticket.relative),
+            relative.deletingLastPathComponent().path == songs.path,
+            let file = getAbsolutefmusicPath(relFilePath: relative, account: owner),
+            ticket == CacheRemoval(file: file, relative: ticket.relative) else { continue }
+      playbackLock.withLock {
+        if playingPaths.contains(file.standardizedFileURL.path) { retry.append(ticket); return }
+        do { try removeItem(at: file, accountInfo: owner) }
+        catch { retry.append(ticket) }
+      }
+    }
+    if retry != prior {
+      do { try JSONEncoder().encode(retry).write(to: journal, options: .atomic) }
+      catch { NSLog("Unable to save deferred cache cleanup (%d entries)", retry.count) }
+    }
   }
 }

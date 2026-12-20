@@ -29,16 +29,16 @@ enum SidebarConfiguration {
     .songs,
     .artists,
     .albums,
+    .directories,
+    .genres,
     .newestAlbums,
-    .recentlyPlayed,
     .lyricsSearch,
     .favoriteSongs,
+    .recentlyPlayed,
+    .downloads,
     .playlists,
-    .genres,
     .favoriteAlbums,
     .favoriteArtists,
-    .directories,
-    .downloads,
   ]
 
   /// Core local/WebDAV entries shown by default. Everything else starts hidden
@@ -47,10 +47,11 @@ enum SidebarConfiguration {
     .songs,
     .artists,
     .albums,
-    .favoriteSongs,
-    .playlists,
     .directories,
+    .favoriteSongs,
+    .recentlyPlayed,
     .downloads,
+    .playlists,
   ]
 
   private struct State: Codable {
@@ -106,9 +107,7 @@ enum SidebarConfiguration {
     let hidden = configurableItems
       .filter { !defaultVisible.contains($0) }
       .map(\.rawValue)
-    let state = State(order: order, hidden: hidden)
-    saveState(state)
-    return state
+    return State(order: order, hidden: hidden)
   }
 
   private static func items(from state: State) -> [SidebarItem] {
@@ -132,7 +131,9 @@ enum SidebarConfiguration {
   }
 
   static func setVisible(_ item: SidebarItem, isVisible: Bool) {
+    guard configurableItems.contains(item) else { return }
     var state = loadState()
+    guard state.hidden.contains(item.rawValue) == isVisible else { return }
     if isVisible {
       state.hidden.removeAll { $0 == item.rawValue }
     } else if !state.hidden.contains(item.rawValue) {

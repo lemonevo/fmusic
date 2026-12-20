@@ -14,15 +14,21 @@ import Foundation
 import os.log
 import UniformTypeIdentifiers
 
+public enum LocalFolderChanges {
+  @TaskLocal public static var directories: Set<String>?
+}
+
 // MARK: - LocalFileItem
 
 private struct LocalFileItem: Sendable {
   let url: URL
   let relativePath: String
-  let songID: String
-  let albumID: String
+  var songID: String
+  let stamp: LocalTrackStamp
+  var albumID: String
   let title: String
   let artistName: String
+  let albumArtistName: String?
   let albumName: String
   let genreName: String?
   let year: Int
@@ -30,8 +36,10 @@ private struct LocalFileItem: Sendable {
   let duration: Int
   let size: Int
   let bitrate: Int
+  let replayGain: Float
   let contentType: String
-  var artwork: Data?
+  var stagedArtwork: URL?
+  var artwork: Data? { stagedArtwork.flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) } }
   let lyrics: String?
   let addedDate: Date
 }
@@ -49,6 +57,7 @@ extension LocalFileItem: FileSourceMediaItem {
 struct FileSourceMetadata: Sendable {
   let title: String
   let artistName: String
+  let albumArtistName: String?
   let albumName: String
   let albumKey: String
   let genreName: String?
@@ -57,6 +66,7 @@ struct FileSourceMetadata: Sendable {
   let duration: Int
   let size: Int
   let bitrate: Int
+  let replayGain: Float
   let contentType: String
   let artwork: Data?
   let lyrics: String?
@@ -74,33 +84,8 @@ enum FileSourceMetadataReader {
   ) async
     -> FileSourceMetadata? {
     let extensionName = fileURL.pathExtension.lowercased()
-    let flacTags = extensionName == "flac" ? FlacTagReader.read(url: fileURL) : nil
-    let mp3Tags = extensionName == "mp3" ? MP3TagReader.read(url: fileURL) : nil
-
-    var metadataTitle: String?
-    var metadataArtist: String?
-    var metadataAlbum: String?
-    var artworkData: Data?
-    var avDurationSeconds = 0
-
-    if flacTags != nil || mp3Tags != nil {
-      // FLAC carries its duration in STREAMINFO; MP3 still needs AVFoundation.
-      if flacTags?.duration == nil {
-        avDurationSeconds = await mediaDurationSeconds(of: fileURL) ?? 0
-      }
-    } else {
-      let asset = AVURLAsset(url: fileURL)
-      let commonMetadata = (try? await asset.load(.commonMetadata)) ?? []
-      metadataTitle = stringValue(in: commonMetadata, identifier: .commonIdentifierTitle)
-      metadataArtist = stringValue(in: commonMetadata, identifier: .commonIdentifierArtist)
-      metadataAlbum = stringValue(in: commonMetadata, identifier: .commonIdentifierAlbumName)
-      artworkData = AVMetadataItem.metadataItems(
-        from: commonMetadata,
-        filteredByIdentifier: .commonIdentifierArtwork
-      ).first?.dataValue
-      avDurationSeconds = await mediaDurationSeconds(asset: asset) ?? 0
-    }
-    let durationSeconds = flacTags?.duration ?? avDurationSeconds
+    let tags = await AudioTags.read(fileURL)
+    let durationSeconds = tags.duration ?? 0
 
     let values = try? fileURL.resourceValues(
       forKeys: [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
@@ -111,7 +96,7 @@ enum FileSourceMetadataReader {
 
     let lyrics = LyricsTextParser.preferredLocalLyrics(
       sidecar: sidecarLyrics(for: fileURL),
-      embedded: flacTags?.lyrics ?? mp3Tags?.lyrics
+      embedded: tags.lyrics
     )
     let lyricTags = lyrics.map(LyricMetadataTags.parse)
 
@@ -119,18 +104,18 @@ enum FileSourceMetadataReader {
     let (trackFromName, nameWithoutTrack) = trackNumber(from: fileName)
     let nameParts = nameWithoutTrack.components(separatedBy: " - ")
     let tagTitle = LyricMetadataTags
-      .firstNonEmpty(flacTags?.title, mp3Tags?.title, metadataTitle)
+      .firstNonEmpty(tags.title)
     // User libraries name files "Title - Artist"; this fork previously assumed
     // the reverse and swapped every untagged song.
     let title = tagTitle ?? lyricTags?.title
       ?? (nameParts.count >= 2 ? nameParts.first! : nameWithoutTrack)
     let tagArtist = LyricMetadataTags
-      .firstNonEmpty(flacTags?.artist, mp3Tags?.artist, metadataArtist)
+      .firstNonEmpty(tags.artist)
     let artistName = tagArtist ?? lyricTags?.artist
       ?? (nameParts.count >= 2 ? nameParts.dropFirst().joined(separator: " - ") : "Unknown Artist")
     let albumFolderURL = fileURL.deletingLastPathComponent()
     let albumTag = LyricMetadataTags
-      .firstNonEmpty(flacTags?.album, mp3Tags?.album, metadataAlbum)
+      .firstNonEmpty(tags.album)
     let albumName = albumTag ?? lyricTags?.album
       ?? (
         albumFolderURL.standardizedFileURL.path == rootURL.standardizedFileURL.path
@@ -138,9 +123,10 @@ enum FileSourceMetadataReader {
           : albumFolderURL.lastPathComponent
       )
     let albumFolderKey = relativePath(of: albumFolderURL, rootURL: rootURL)
+    let albumArtist = LyricMetadataTags.firstNonEmpty(tags.albumArtist)
     let albumKey = FileSourceLibraryWriter.albumKey(
       albumName: albumTag ?? lyricTags?.album,
-      fallbackDirectoryPath: albumFolderKey
+      artist: artistName, albumArtist: albumArtist, directory: albumFolderKey
     )
     let mimeType = MimeFileConverter.convertToValidMimeTypeWhenNeccessary(
       mimeType: MimeFileConverter.getMIMEType(filenameExtension: extensionName)
@@ -150,20 +136,23 @@ enum FileSourceMetadataReader {
     // Compress while reading: the items array lives until the whole folder has
     // been read, so multi-megabyte embedded covers would otherwise pile up in memory.
     // Folder covers arrive already compressed from folderArtwork(in:).
-    let tagArtwork = flacTags?.picture ?? mp3Tags?.picture ?? artworkData
-    let artwork = tagArtwork.map(ArtworkImageEncoder.compressedData(from:)) ?? folderArtwork
+    let tagArtwork = tags.picture
+    let artwork = tagArtwork.map { ArtworkImageEncoder.compressedData(from: $0) }
+      ?? LocalLibraryIndexer.sidecarArtwork(for: fileURL) ?? folderArtwork
 
     return FileSourceMetadata(
       title: title,
       artistName: artistName,
+      albumArtistName: albumArtist,
       albumName: albumName,
       albumKey: albumKey,
-      genreName: flacTags?.genre ?? mp3Tags?.genre,
-      year: flacTags?.year ?? mp3Tags?.year ?? 0,
-      track: flacTags?.track ?? mp3Tags?.track ?? trackFromName,
+      genreName: tags.genre,
+      year: tags.year ?? 0,
+      track: tags.track ?? trackFromName,
       duration: durationSeconds,
       size: size,
       bitrate: bitrate,
+      replayGain: tags.replayGain ?? 0,
       contentType: mimeType,
       artwork: artwork,
       lyrics: lyrics,
@@ -179,32 +168,7 @@ enum FileSourceMetadataReader {
     return String(path.dropFirst(rootPath.count + 1))
   }
 
-  nonisolated private static func mediaDurationSeconds(of fileURL: URL) async -> Int? {
-    await mediaDurationSeconds(asset: AVURLAsset(url: fileURL))
-  }
-
-  nonisolated private static func mediaDurationSeconds(asset: AVURLAsset) async -> Int? {
-    guard let duration = try? await asset.load(.duration) else { return nil }
-    let seconds = CMTimeGetSeconds(duration)
-    guard seconds.isFinite, seconds > 0 else { return nil }
-    return Int(seconds.rounded())
-  }
-
-  nonisolated private static func stringValue(
-    in metadata: [AVMetadataItem],
-    identifier: AVMetadataIdentifier
-  )
-    -> String? {
-    guard let item = AVMetadataItem.metadataItems(
-      from: metadata,
-      filteredByIdentifier: identifier
-    ).first else { return nil }
-    if let string = item.stringValue, !string.isEmpty { return string }
-    if let value = item.value as? String, !value.isEmpty { return value }
-    return nil
-  }
-
-  nonisolated private static func trackNumber(from fileName: String) -> (Int, String) {
+  nonisolated static func trackNumber(from fileName: String) -> (Int, String) {
     let trimmed = fileName.trimmingCharacters(in: .whitespaces)
     let digits = trimmed.prefix { $0.isNumber }
     guard !digits.isEmpty, let number = Int(digits) else { return (0, trimmed) }
@@ -215,10 +179,10 @@ enum FileSourceMetadataReader {
     return (number, String(rest))
   }
 
-  nonisolated private static func sidecarLyrics(for fileURL: URL) -> String? {
-    for pathExtension in ["yrc", "qrc", "krc", "lrc"] {
+  nonisolated static func sidecarLyrics(for fileURL: URL) -> String? {
+    for pathExtension in WebDAVScanIndex.lyricExtensions {
       let lyricsURL = fileURL.deletingPathExtension().appendingPathExtension(pathExtension)
-      if let data = try? Data(contentsOf: lyricsURL),
+      if let data = try? Data(contentsOf: lyricsURL, options: .mappedIfSafe),
          let content = LyricsSidecarReader.text(from: data),
          !content.isEmpty {
         return content
@@ -235,11 +199,7 @@ final class LocalLibraryIndexer: LibrarySyncer {
   nonisolated static let audioExtensions: Set<String> = [
     "flac", "mp3", "m4a", "mp4", "aac", "wav", "aiff", "aif", "ogg", "oga", "opus",
   ]
-  nonisolated private static let coverFileNames = [
-    "cover.jpg", "cover.jpeg", "cover.png",
-    "folder.jpg", "folder.jpeg", "folder.png",
-    "front.jpg", "front.jpeg", "front.png",
-  ]
+  nonisolated private static let coverFileNames = WebDAVScanIndex.coverPaths(in: "")
 
   private let accountObjectId: NSManagedObjectID
   private let accountInfo: AccountInfo
@@ -263,6 +223,10 @@ final class LocalLibraryIndexer: LibrarySyncer {
 
   private static var activeIndexTasks = [AccountInfo: Task<(), Error>]()
 
+  static func cancelIndexing(for info: AccountInfo) {
+    activeIndexTasks[info]?.cancel()
+  }
+
   func syncInitial(statusNotifyier: SyncCallbacks?) async throws {
     if let existingTask = Self.activeIndexTasks[accountInfo] {
       try await existingTask.value
@@ -281,55 +245,90 @@ final class LocalLibraryIndexer: LibrarySyncer {
   private func performIndexing(statusNotifyier: SyncCallbacks?) async throws {
     guard let credentials else { throw LocalFolderError.noFolderSelected }
     let folderURL = try LocalFolderAccess.shared.activate(credentials: credentials)
-    // Directory enumeration hits the filesystem for every entry; keep it off the
-    // main actor so the UI stays responsive while a large folder is scanned.
-    let files = await Task.detached(priority: .utility) {
-      Self.audioFiles(in: folderURL)
-    }.value
-
-    os_log(
-      "Local indexing started: %d files in %s",
-      log: log,
-      type: .info,
-      files.count,
-      folderURL.path
-    )
-    statusNotifyier?.notifySyncStarted(ofType: .song, totalCount: files.count)
-
-    var items = [LocalFileItem]()
-    items.reserveCapacity(files.count)
-    var artworkAlbumIDs = Set<String>()
-    // One cover read per folder instead of once per track in that folder.
-    let folderArtwork = await Self.folderArtworkMap(
-      for: Set(files.map { $0.deletingLastPathComponent() })
-    )
-    for fileURL in files {
-      guard var item = await Self.read(
-        fileURL: fileURL,
-        rootURL: folderURL,
-        folderArtwork: folderArtwork[fileURL.deletingLastPathComponent().path]
-      )
-      else {
-        statusNotifyier?.notifyParsedObject(ofType: .song)
-        continue
-      }
-      // Keep one artwork copy per album instead of one per song.
-      if item.artwork != nil, !artworkAlbumIDs.insert(item.albumID).inserted {
-        item.artwork = nil
-      }
-      items.append(item)
-      statusNotifyier?.notifyParsedObject(ofType: .song)
-    }
-
-    let itemsToWrite = items
-    let activeSongPaths = Set(
-      files.map { FileSourceMetadataReader.relativePath(of: $0, rootURL: folderURL) }
-    )
     let accountObjectId = accountObjectId
     let accountInfo = accountInfo
     let cacheFileManager = CacheFileManager.shared
+    let initial = (statusNotifyier as? LibrarySyncProgressBridge)?.batchSaved != nil
+    let resumeURL = cacheFileManager.getOrCreateAbsoluteAccountDirectory(for: accountInfo)?
+      .appendingPathComponent("import-local-v1.plist")
+    var checkpoint = initial ? await Task.detached { WebDAVScanIndex.load(from: resumeURL) }.value : WebDAVScanIndex()
+    let indexURL = resumeURL?.deletingLastPathComponent().appendingPathComponent("local-tracks-v1.plist")
+    let known = try await storage.async.performAndGet { companion in
+      let account = companion.library.getAccount(managedObjectId: accountObjectId)
+      var result = [String: String]()
+      for song in companion.library.getSongs(for: account) where song.id.hasPrefix("local_song_") {
+        if let path = song.url { result[path] = song.id }
+      }
+      return result
+    }
+    var index = await Task.detached { LocalTrackIndex(known: known, saved: LocalTrackIndex.load(indexURL)) }.value
+    var protectedPaths = Set<String>()
+    let rootKeys: Set<URLResourceKey> = [.volumeIdentifierKey, .fileResourceIdentifierKey]
+    let root = try folderURL.resourceValues(forKeys: rootKeys)
+    var batches = InitialImportBatches()
+    var items = [LocalFileItem]()
+    let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: staging) }
+    var lastFolder: URL?
+    var folderArtwork: Data?
+    var paths = Set<String>()
+    var failed = 0
+    statusNotifyier?.notifySyncStarted(ofType: .song, totalCount: 0)
+    for try await chunk in Self.audioFiles(in: folderURL) {
+      for (fileURL, entry) in chunk {
+        try Task.checkCancellation()
+        let path = entry.relativePath
+        paths.insert(path)
+        defer { statusNotifyier?.notifyParsedObject(ofType: .song) }
+        if let directories = LocalFolderChanges.directories, !initial, index.hasRecord(path),
+           !directories.contains(fileURL.deletingLastPathComponent().standardizedFileURL.path) {
+          protectedPaths.insert(path)
+          continue
+        }
+        if known[path] != nil, checkpoint.audio[path]?.matches(entry) == true { protectedPaths.insert(path); continue }
+        let folder = fileURL.deletingLastPathComponent()
+        if lastFolder != folder {
+          lastFolder = folder
+          folderArtwork = await Task.detached(priority: .utility) { Self.folderArtwork(in: folder) }.value
+        }
+        guard var item = try await Self.read(fileURL: fileURL, rootURL: folderURL, folderArtwork: folderArtwork,
+                                             staging: staging)
+        else { failed += 1; protectedPaths.insert(path); continue }
+        item.songID = index.resolve(path: path, stamp: item.stamp, root: folderURL)
+        if LibraryHealth.unknown(item.albumName, artist: false) {
+          item.albumID = FileSourceLibraryWriter.isolatedID("local", item.songID)
+        }
+        items.append(item)
+        if initial {
+          checkpoint.audio[path] = .init(entry)
+          let before = batches.saved
+          try await batches.flush(items, hasMore: true, callbacks: statusNotifyier,
+                                  storage: storage, id: accountObjectId, info: accountInfo)
+          if batches.saved > before {
+            items.removeAll()
+            let snapshot = index
+            try await Task.detached { try snapshot.save(to: indexURL, retainingPrevious: true) }.value
+            try await checkpoint.persist(at: resumeURL)
+          }
+        }
+      }
+    }
+    try Task.checkCancellation()
+    let itemsToWrite = items
+    let activeSongPaths = paths
+    // A disconnected volume or incomplete traversal cannot authorize removals.
+    let current = try URL(fileURLWithPath: folderURL.path).resourceValues(forKeys: rootKeys)
+    guard FileManager.default.isReadableFile(atPath: folderURL.path),
+          current.volumeIdentifier?.isEqual(root.volumeIdentifier) == true,
+          current.fileResourceIdentifier?.isEqual(root.fileResourceIdentifier) == true
+    else { throw LocalFolderError.accessDenied }
+    let snapshot = index
+    let protected = protectedPaths
+    let canPrune = paths.count > failed && !paths.isEmpty
     try await storage.async.perform { asyncCompanion in
       let account = asyncCompanion.library.getAccount(managedObjectId: accountObjectId)
+      try Task.checkCancellation()
       FileSourceLibraryWriter.write(
         items: itemsToWrite,
         account: account,
@@ -337,29 +336,28 @@ final class LocalLibraryIndexer: LibrarySyncer {
         library: asyncCompanion.library,
         cacheFileManager: cacheFileManager
       )
-      if !files.isEmpty {
+      if canPrune {
         FileSourceLibraryWriter.removeStaleEntries(
           library: asyncCompanion.library,
           account: account,
           activeSongPaths: activeSongPaths,
+          localIDs: snapshot.records.mapValues { $0.id }, protectedPaths: protected,
           cacheFileManager: cacheFileManager
         )
+        FileSourceLibraryWriter.deduplicateSongs(
+          account: account,
+          library: asyncCompanion.library
+        )
       }
-      FileSourceLibraryWriter.mergeAlbumsByName(
-        account: account,
-        library: asyncCompanion.library
-      )
-      FileSourceLibraryWriter.deduplicateSongs(
-        account: account,
-        library: asyncCompanion.library
-      )
       FileSourceLibraryWriter.updateDenormalizedValues(
         account: account,
         library: asyncCompanion.library
       )
-      asyncCompanion.saveContext()
+      try Task.checkCancellation()
     }
-    os_log("Local indexing finished: %d songs", log: log, type: .info, itemsToWrite.count)
+    try await Task.detached { try snapshot.save(to: indexURL, retainingPrevious: !canPrune || !protected.isEmpty) }.value
+    if let resumeURL { try? FileManager.default.removeItem(at: resumeURL) }
+    os_log("Local indexing finished: %d songs", log: log, type: .info, paths.count - failed)
     Task { @MainActor [accountInfo] in
       await MetadataBackfillService.shared.backfill(accountInfo: accountInfo)
     }
@@ -367,28 +365,45 @@ final class LocalLibraryIndexer: LibrarySyncer {
 
   // MARK: Helpers
 
-  nonisolated private static func audioFiles(in folderURL: URL) -> [URL] {
-    guard let enumerator = FileManager.default.enumerator(
-      at: folderURL,
-      includingPropertiesForKeys: [.isRegularFileKey],
-      options: [.skipsHiddenFiles, .skipsPackageDescendants]
-    ) else { return [] }
-
-    var files = [URL]()
-    for case let url as URL in enumerator {
-      guard audioExtensions.contains(url.pathExtension.lowercased()),
-            (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
-      else { continue }
-      files.append(url)
+  // Enumerate off the main actor. A failed subtree must never authorize stale-file removal.
+  nonisolated static func audioFiles(in folderURL: URL) -> AsyncThrowingStream<[(URL, WebDAVEntry)], Error> {
+    AsyncThrowingStream { stream in
+      let worker = Task.detached(priority: .utility) {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        guard let enumerator = FileManager.default.enumerator(
+          at: folderURL, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .skipsPackageDescendants],
+          errorHandler: { _, error in stream.finish(throwing: error); return false }
+        ) else { stream.finish(throwing: CocoaError(.fileReadNoSuchFile)); return }
+        var chunk = [(URL, WebDAVEntry)]()
+        var first = true
+        do {
+          while let url = enumerator.nextObject() as? URL {
+            try Task.checkCancellation()
+            guard audioExtensions.contains(url.pathExtension.lowercased()) else { continue }
+            let values = try url.resourceValues(forKeys: keys)
+            guard values.isRegularFile == true else { continue }
+            let path = FileSourceMetadataReader.relativePath(of: url, rootURL: folderURL)
+            chunk.append((url, WebDAVEntry(relativePath: path, isDirectory: false, size: values.fileSize ?? 0,
+                                            lastModified: values.contentModificationDate, contentType: nil)))
+            if chunk.count >= (first ? 6 : 128) {
+              stream.yield(chunk)
+              chunk.removeAll()
+              first = false
+            }
+          }
+          if !chunk.isEmpty { stream.yield(chunk) }
+          stream.finish()
+        } catch { stream.finish(throwing: error) }
+      }
+      stream.onTermination = { _ in worker.cancel() }
     }
-    return files.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
   }
 
   nonisolated private static func read(
     fileURL: URL,
     rootURL: URL,
-    folderArtwork: Data?
-  ) async
+    folderArtwork: Data?, staging: URL
+  ) async throws
     -> LocalFileItem? {
     let songRelativePath = FileSourceMetadataReader.relativePath(of: fileURL, rootURL: rootURL)
     guard !songRelativePath.isEmpty,
@@ -399,16 +414,24 @@ final class LocalLibraryIndexer: LibrarySyncer {
           )
     else { return nil }
 
+    guard metadata.size > 0, metadata.duration > 0 || ["ogg", "oga", "opus"].contains(fileURL.pathExtension.lowercased()),
+          let stamp = try? LocalTrackStamp.read(fileURL, duration: metadata.duration) else { return nil }
+    let albumID = FileSourceLibraryWriter.albumID(scope: "local", key: metadata.albumKey)
+    var staged: URL?
+    if let artwork = metadata.artwork {
+      let destination = staging.appendingPathComponent(UUID().uuidString)
+      try artwork.write(to: destination)
+      staged = destination
+    }
     return LocalFileItem(
       url: fileURL,
       relativePath: songRelativePath,
-      songID: FileSourceLibraryWriter.stableID(prefix: "local_song_", value: songRelativePath),
-      albumID: FileSourceLibraryWriter.stableID(
-        prefix: "local_album_",
-        value: metadata.albumKey
-      ),
+      songID: "", // Assigned by the account index before writing.
+      stamp: stamp,
+      albumID: albumID,
       title: metadata.title,
       artistName: metadata.artistName,
+      albumArtistName: metadata.albumArtistName,
       albumName: metadata.albumName,
       genreName: metadata.genreName,
       year: metadata.year,
@@ -416,30 +439,27 @@ final class LocalLibraryIndexer: LibrarySyncer {
       duration: metadata.duration,
       size: metadata.size,
       bitrate: metadata.bitrate,
+      replayGain: metadata.replayGain,
       contentType: metadata.contentType,
-      artwork: metadata.artwork,
+      stagedArtwork: staged,
       lyrics: metadata.lyrics,
       addedDate: metadata.addedDate
     )
   }
 
-  nonisolated private static func folderArtworkMap(
-    for folders: Set<URL>
-  ) async
-    -> [String: Data] {
-    var result = [String: Data]()
-    for folder in folders {
-      if let data = folderArtwork(in: folder) {
-        result[folder.path] = data
-      }
-    }
-    return result
+  nonisolated static func folderArtwork(in folderURL: URL) -> Data? {
+    readArtwork(coverFileNames.map { folderURL.appendingPathComponent($0) })
   }
 
-  nonisolated static func folderArtwork(in folderURL: URL) -> Data? {
-    for coverName in coverFileNames {
-      let coverURL = folderURL.appendingPathComponent(coverName)
-      if let data = try? Data(contentsOf: coverURL), !data.isEmpty {
+  nonisolated static func sidecarArtwork(for audio: URL) -> Data? {
+    readArtwork(WebDAVScanIndex.imageExtensions.map {
+      audio.deletingPathExtension().appendingPathExtension($0)
+    })
+  }
+
+  nonisolated private static func readArtwork(_ candidates: [URL]) -> Data? {
+    for coverURL in candidates {
+      if let data = try? Data(contentsOf: coverURL, options: .mappedIfSafe), data.count <= 24 * 1024 * 1024, ArtworkImageEncoder.isDecodable(data) {
         // One compressed copy per folder; every song in it shares this data.
         return ArtworkImageEncoder.compressedData(from: data)
       }

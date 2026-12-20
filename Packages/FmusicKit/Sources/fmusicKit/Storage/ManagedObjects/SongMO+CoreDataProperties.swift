@@ -23,6 +23,9 @@ import CoreData
 import Foundation
 
 extension SongMO {
+  @NSManaged public var performers: NSOrderedSet?
+  @NSManaged public var artistDisplay: String?
+
   @nonobjc
   public class func fetchRequest() -> NSFetchRequest<SongMO> {
     NSFetchRequest<SongMO>(entityName: "Song")

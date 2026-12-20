@@ -48,14 +48,14 @@ public protocol NowPlayingCenter: AnyObject {
 
 /// Extra keys understood by the fmusic platform layer on top of the MediaPlayer keys.
 public enum NowPlayingInfoKey {
-  /// PNG data of the current artwork, used to forward artwork to MediaRemote on macOS.
+  /// Content identifier for the encoded system cover on macOS.
+  static let artworkIdentifier = "fmusic.nowPlaying.artworkIdentifier"
   public static let artworkData = "fmusic.nowPlaying.artworkData"
 }
 
 // MARK: - MediaPlayerNowPlayingCenter
 
-/// `MPNowPlayingInfoCenter` backed Now Playing center (iOS/iPadOS/Catalyst and the
-/// interim macOS implementation until MediaRemote lands with the pure-AppKit target).
+/// Public system media publisher shared by the Apple platforms.
 @MainActor
 public final class MediaPlayerNowPlayingCenter: NowPlayingCenter {
   #if canImport(MediaPlayer)
@@ -108,8 +108,8 @@ public final class MediaPlayerNowPlayingCenter: NowPlayingCenter {
 public enum PlatformNowPlaying {
   @MainActor
   public static func makeCenter() -> NowPlayingCenter {
-    #if canImport(AppKit)
-    return MediaRemoteNowPlayingCenter()
+    #if os(macOS)
+    return MacNowPlayingCenter()
     #else
     return MediaPlayerNowPlayingCenter()
     #endif

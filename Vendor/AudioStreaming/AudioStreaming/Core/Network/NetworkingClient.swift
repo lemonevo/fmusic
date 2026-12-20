@@ -84,14 +84,16 @@ final class NetworkingClient {
   /// Creates a data stream for the given `URLRequest`
   /// - parameter request: A `URLRequest` to be used for the data stream
   func stream(request: URLRequest) -> NetworkDataStream {
-    let stream = NetworkDataStream(id: UUID(), underlyingQueue: networkQueue)
+    let stream = NetworkDataStream(id: UUID(), underlyingQueue: networkQueue) { [weak self] stream in
+      self?.remove(task: stream)
+    }
     setupRequest(stream, request: request)
     return stream
   }
 
-  func remove(task: NetworkDataStream) {
+  private func remove(task: NetworkDataStream) {
     tasksLock.withLock {
-      if !tasks.isEmpty {
+      if tasks[task] != nil {
         tasks[task] = nil
       }
     }

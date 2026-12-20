@@ -57,6 +57,7 @@ public class AbstractPlayable: AbstractLibraryEntity, Downloadable {
   }
 
   override public func imagePath(setting: ArtworkDisplayPreference) -> String? {
+    if let manual = chosenCover ?? asSong?.album?.chosenCover { return manual }
     switch setting {
     case .id3TagOnly:
       return embeddedArtwork?.imagePath

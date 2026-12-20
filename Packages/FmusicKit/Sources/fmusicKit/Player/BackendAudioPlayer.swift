@@ -35,6 +35,7 @@ protocol BackendAudioPlayerNotifiable {
   func playNext()
   func didItemFinishedPlaying()
   func notifyItemPreparationFinished()
+  func playbackFailed(_ reason: PlaybackFailure, for item: AbstractPlayable, advance: Bool)
   func notifyErrorOccurred(error: Error)
   func didReadStreamMetadata(_ metadata: [String: String])
 }
@@ -90,17 +91,28 @@ class BackendAudioPlayer: NSObject {
   )
   private let fileManager = CacheFileManager.shared
   private var audioSessionHandler: AudioSessionHandler
+  private var streamTask: Task<Void, Never>?
+  private var activeEntry: UUID?
+  private var queuedEntry: UUID?
+  private var recoveryTask: Task<Void, Never>?
+  private var failedPreload: AbstractPlayable?
+  private var preloadTask: Task<Void, Never>?
   private var isTriggerReinsertPlayableAllowed = true
   private var wasPlayingBeforeErrorOccurred: Bool = false
   private var userDefinedPlaybackRate: PlaybackRate = .one
   private var currentPreparedUrl: String = ""
   private var currentPlayUrl: String = ""
-  private var nextPreloadedPlayable: AbstractPlayable?
+  private var nextPreloadedPlayable: AbstractPlayable? {
+    didSet { updateCacheProtection() }
+  }
   private var nextPreloadedUrl: String = ""
   /// Duration from the server metadata, used while the player can't determine it
   private var currentMetadataDuration: Double = 0.0
-  private var currentPlayable: AbstractPlayable?
+  private var currentPlayable: AbstractPlayable? {
+    didSet { updateCacheProtection() }
+  }
   private var isPreviousPlaylableFinshed = true
+  private var pausedDuringPreparation = false
   private var isAutoStartPlayback = true
   private var seekTimeWhenStarted: Double?
   private var timerElapsedTimeInterval: Timer?
@@ -132,7 +144,7 @@ class BackendAudioPlayer: NSObject {
   public private(set) var isPlaying: Bool = false
   public private(set) var isErrorOccurred: Bool = false
   public private(set) var playType: PlayType?
-  private var perloadedPlayType: PlayType?
+  private var preloadedPlayType: PlayType?
   var responder: BackendAudioPlayerNotifiable?
   var volume: Float {
     get {
@@ -164,6 +176,14 @@ class BackendAudioPlayer: NSObject {
 
   var playbackRate: PlaybackRate {
     userDefinedPlaybackRate
+  }
+
+  func isRendering(_ playable: AbstractPlayable) -> Bool {
+    isPlaying && player?.getState() == .playing && hasActiveClock(for: playable)
+  }
+
+  func hasActiveClock(for playable: AbstractPlayable) -> Bool {
+    !currentPlayUrl.isEmpty && currentPlayable == playable
   }
 
   var canBeContinued: Bool {
@@ -205,8 +225,8 @@ class BackendAudioPlayer: NSObject {
       withTimeInterval: updateElapsedTimeInterval.seconds,
       repeats: true
     ) { [weak self] timer in
-      Task { @MainActor in
-        guard let self = self else { return }
+      MainActor.assumeIsolated {
+        guard let self, self.isPlaying, !self.currentPlayUrl.isEmpty else { return }
         self.checkForPreloadNextPlayerItem()
         self.responder?.didElapsedTimeChange()
       }
@@ -216,9 +236,8 @@ class BackendAudioPlayer: NSObject {
       repeats: true
     ) { [weak self] timer in
       MainActor.assumeIsolated {
-        guard let self = self else { return }
-        let cmTime = CMTime(value: Int64(self.elapsedTime * 1_000), timescale: 1_000)
-        self.responder?.didLyricsTimeChange(time: cmTime)
+        guard let self, self.isPlaying, !self.currentPlayUrl.isEmpty else { return }
+        self.notifyLyricPosition()
       }
     }
     // `scheduledTimer` only registers for the default mode; keep the clocks running while
@@ -232,29 +251,66 @@ class BackendAudioPlayer: NSObject {
     timerLyricsTimeInterval?.invalidate()
   }
 
+  private func updateCacheProtection() {
+    let paths = [currentPlayable, nextPreloadedPlayable].compactMap { item -> URL? in
+      guard let item else { return nil }
+      return item.relFilePath ?? fileManager.createRelPath(for: item)
+    }
+    fileManager.protectPlayback(paths)
+  }
+
+  private var hasReadyPreload: Bool {
+    nextPreloadedPlayable != nil && !nextPreloadedUrl.isEmpty
+  }
+
+  func refreshPreload() {
+    guard failedPreload != nil || nextPreloadedPlayable != nil else { return }
+    let expected = nextPlayablePreloadCB?()
+    if failedPreload != expected { failedPreload = nil }
+    guard let nextPreloadedPlayable, expected != nextPreloadedPlayable else { return }
+    discardPreload()
+  }
+
+  private func discardPreload(alreadyRemoved: Bool = false) {
+    preloadTask?.cancel()
+    preloadTask = nil
+    if !alreadyRemoved, let queuedEntry { player?.cancelQueuedEntry(queuedEntry) }
+    queuedEntry = nil
+    nextPreloadedPlayable = nil
+    nextPreloadedUrl = ""
+    preloadedPlayType = nil
+  }
+
   private func checkForPreloadNextPlayerItem() {
+    if playType == .stream { PlaybackBandwidth.streamingUntil = .now.advanced(by: .seconds(2)) }
     guard isAutoStartPlayback else { return }
     if nextPreloadedPlayable == nil, elapsedTime.isFinite, elapsedTime > 0, duration.isFinite,
        duration > 0 {
       let remainingTime = duration - elapsedTime
-      let preloadThreshold = max(10, crossfadeDuration + 8)
+      let preloadThreshold = PlaybackBandwidth.preloadLead(crossfade: crossfadeDuration,
+                                                            cellular: networkMonitor.isCellular)
       if remainingTime > 0, remainingTime < preloadThreshold {
-        nextPreloadedPlayable = nextPlayablePreloadCB?()
-        guard let nextPreloadedPlayable = nextPreloadedPlayable else { return }
-        os_log(.default, "Preloading: %s", nextPreloadedPlayable.displayString)
-        if nextPreloadedPlayable.isCached {
-          insertCachedPlayable(playable: nextPreloadedPlayable, queueType: .queue)
-        } else if !isOfflineMode {
-          Task { @MainActor in
+        guard let candidate = nextPlayablePreloadCB?(), candidate.isPlayableOniOS,
+              candidate != currentPlayable, candidate != failedPreload else { return }
+        let cached = candidate.audioFileState(in: fileManager).usable
+        guard cached || (!isOfflineMode && networkMonitor.isConnectedToNetwork) else { return }
+        nextPreloadedPlayable = candidate
+        os_log(.default, "Preloading: %s", candidate.displayString)
+        if cached {
+          insertCachedPlayable(playable: candidate, queueType: .queue)
+        } else {
+          preloadTask = Task { @MainActor in
+            guard !Task.isCancelled else { return }
             do {
-              try await insertStreamPlayable(playable: nextPreloadedPlayable, queueType: .queue)
-              if self.isAutoCachePlayedItems, nextPreloadedPlayable.isDownloadAvailable,
-                 let accountInfo = nextPreloadedPlayable.account?.info {
-                self.getPlayableDownloaderCB(accountInfo).download(object: nextPreloadedPlayable)
-              }
+              try await insertStreamPlayable(playable: candidate, queueType: .queue)
             } catch {
-              self.nextPreloadedPlayable = nil
-              self.eventLogger.report(topic: "Player", error: error)
+              guard !Task.isCancelled else { return }
+              self.discardPreload()
+              if !(error is CancellationError) {
+                // Avoid retrying every 200 ms. Normal playback still gets a fresh request.
+                failedPreload = candidate
+                eventLogger.report(topic: "Player", error: error)
+              }
             }
           }
         }
@@ -266,29 +322,66 @@ class BackendAudioPlayer: NSObject {
   private func itemFinishedPlaying() {
     isTriggerReinsertPlayableAllowed = true
     isPreviousPlaylableFinshed = true
-    if nextPreloadedPlayable != nil {
+    refreshPreload()
+    if hasReadyPreload {
       isPlaying = true
       startTimers()
     } else {
+      discardPreload()
       isPlaying = false
       stopTimers()
     }
     responder?.didItemFinishedPlaying()
   }
 
-  private func handleError(error: Error) {
+  private func failCurrent(_ reason: PlaybackFailure) {
+    guard let item = currentPlayable else { return }
+    let advance = shouldPlaybackStart
+    clearPlayer()
+    restartPlayer()
+    // Defer queue mutation until the original selection has finished updating.
+    recoveryTask = Task { @MainActor [weak self] in
+      guard let self, !Task.isCancelled else { return }
+      self.eventLogger.info(topic: "Player", statusCode: .playerError,
+        message: item.displayString + " · " + reason.localizedDescription,
+        displayPopup: reason == .access || reason == .interrupted)
+      guard !Task.isCancelled else { return }
+      self.responder?.notifyErrorOccurred(error: reason)
+      guard !Task.isCancelled else { return }
+      self.responder?.playbackFailed(reason, for: item, advance: advance)
+    }
+  }
+
+  private func handleError(error: AudioStreaming.AudioPlayerError) {
+    let reason = PlaybackFailure.classify(error)
+    if case .networkError = error {
+      failCurrent(reason)
+      return
+    }
+    if reason == .unsupported || !isTriggerReinsertPlayableAllowed {
+      failCurrent(reason)
+      return
+    }
+    let interruptedAt = currentPlayUrl.isEmpty ? seekTimeWhenStarted : elapsedTime
     isErrorOccurred = true
-    wasPlayingBeforeErrorOccurred = isPlaying
+    let wasPlaying = isPlaying
     pause()
-    nextPreloadedPlayable = nil
-    nextPreloadedUrl = ""
+    wasPlayingBeforeErrorOccurred = wasPlaying
+    discardPreload()
+    currentPreparedUrl = ""
+    currentPlayUrl = ""
     isPreviousPlaylableFinshed = true
     restartPlayer()
     eventLogger.report(topic: "Player Status", error: error)
     responder?.notifyErrorOccurred(error: error)
     if isTriggerReinsertPlayableAllowed {
       isTriggerReinsertPlayableAllowed = false
+      let interruptedItem = currentPlayable
       triggerReinsertPlayableCB?()
+      if let interruptedAt, interruptedAt > 0, interruptedItem == currentPlayable,
+         currentPlayable?.isRadio == false {
+        seek(toSecond: interruptedAt)
+      }
     }
   }
 
@@ -301,6 +394,8 @@ class BackendAudioPlayer: NSObject {
   }
 
   func pause() {
+    recoveryTask?.cancel()
+    if currentPlayUrl.isEmpty { pausedDuringPreparation = true }
     isPlaying = false
     player?.pause()
     stopTimers()
@@ -318,11 +413,25 @@ class BackendAudioPlayer: NSObject {
     player?.rate = Float(newValue.asDouble)
   }
 
+  func restorePositionIfNeeded(_ position: Double) {
+    guard seekTimeWhenStarted == nil else { return }
+    seek(toSecond: position)
+  }
+
+  nonisolated static func seekPosition(_ requested: Double, duration: Double) -> Double? {
+    guard requested.isFinite else { return nil }
+    let position = max(0, requested)
+    return duration.isFinite && duration > 0 ? min(position, duration) : position
+  }
+
   func seek(toSecond: Double) {
+    let limit = currentPlayUrl.isEmpty ? currentMetadataDuration : duration
+    guard let toSecond = Self.seekPosition(toSecond, duration: limit) else { return }
     // before the stream has started, the seek is applied in didStartPlaying
-    if currentPlayUrl != "",
-       player?.getState() == .playing || player?.getState() == .paused {
+    if !currentPlayUrl.isEmpty, let state = player?.getState(),
+       state == .playing || state == .paused || state == .bufferring {
       seekTimeWhenStarted = nil
+      if playType == .stream { PlaybackBandwidth.reserve(seconds: 2) }
       player?.seek(to: toSecond)
       // The player reports the requested position as soon as the seek is requested, so the bar
       // and the lyrics (which share this clock) can move now instead of on the next tick.
@@ -333,12 +442,18 @@ class BackendAudioPlayer: NSObject {
   }
 
   private func notifyCurrentTime() {
-    let time = CMTime(value: Int64(elapsedTime * 1_000), timescale: 1_000)
     responder?.didElapsedTimeChange()
-    responder?.didLyricsTimeChange(time: time)
+    notifyLyricPosition()
+  }
+
+  private func notifyLyricPosition() {
+    let time = elapsedTime
+    guard time.isFinite, time >= 0 else { return }
+    responder?.didLyricsTimeChange(time: CMTime(seconds: time, preferredTimescale: 1_000_000))
   }
 
   private func restartPlayer() {
+    player?.delegate = nil
     player = nil
     initAudioStreamingPlayerAndNodes()
   }
@@ -371,7 +486,7 @@ class BackendAudioPlayer: NSObject {
   }
 
   var shouldPlaybackStart: Bool {
-    (!isErrorOccurred && isAutoStartPlayback) || (isErrorOccurred && wasPlayingBeforeErrorOccurred)
+    !pausedDuringPreparation && (isErrorOccurred ? wasPlayingBeforeErrorOccurred : isAutoStartPlayback)
   }
 
   func requestToPlay(
@@ -381,53 +496,71 @@ class BackendAudioPlayer: NSObject {
   ) {
     userDefinedPlaybackRate = playbackRate
     player?.rate = Float(userDefinedPlaybackRate.asDouble)
+    pausedDuringPreparation = false
     isAutoStartPlayback = autoStartPlayback
     handleRequest(playable: playable)
   }
 
   private func handleRequest(playable: AbstractPlayable) {
+    recoveryTask?.cancel()
+    activeEntry = nil
+    failedPreload = nil
+    streamTask?.cancel()
+    streamTask = nil
+    seekTimeWhenStarted = nil
+    currentPreparedUrl = ""
+    if currentPlayable != playable || !isErrorOccurred {
+      isErrorOccurred = false
+      isTriggerReinsertPlayableAllowed = true
+    }
     currentMetadataDuration = Double(playable.duration)
+    let fileState = playable.audioFileState(in: fileManager)
+    if fileState == .unavailable,
+       let library = cacheProxy as? LibraryStorage, library.repairMissingFile(playable, files: fileManager) {
+      library.saveContext()
+    }
     currentPlayable = playable
-    if isPreviousPlaylableFinshed, let nextPreloadedPlayable = nextPreloadedPlayable,
+    if isPreviousPlaylableFinshed, hasReadyPreload, let nextPreloadedPlayable = nextPreloadedPlayable,
        nextPreloadedPlayable == playable {
       // Do nothing next preloaded playable has already been queued to player
       os_log(.default, "Play Preloaded: %s", nextPreloadedPlayable.displayString)
       currentPreparedUrl = ""
+      activeEntry = queuedEntry
+      queuedEntry = nil
       currentPlayUrl = nextPreloadedUrl
-      playType = perloadedPlayType
-      perloadedPlayType = nil
+      playType = preloadedPlayType
+      if playable.isSong { userStatistics.playedSong(isPlayedFromCache: playType == .cache) }
+      if playType == .stream, isAutoCachePlayedItems, !playable.usesWebDAVPlayback, playable.isDownloadAvailable,
+         !playable.isRadio, let accountInfo = playable.account?.info {
+        getPlayableDownloaderCB(accountInfo).download(object: playable)
+      }
+      preloadedPlayType = nil
       isPreviousPlaylableFinshed = false
       currentReplayGainValue = nextPreloadedPlayable.replayGainTrackGain
       applyReplayGain()
       self.nextPreloadedPlayable = nil
       nextPreloadedUrl = ""
       responder?.notifyItemPreparationFinished()
-    } else if let relFilePath = playable.relFilePath,
-              fileManager.fileExits(relFilePath: relFilePath) {
+    } else if fileState.usable {
       currentPlayUrl = ""
-      nextPreloadedPlayable = nil
-      nextPreloadedUrl = ""
+      discardPreload()
+      isPreviousPlaylableFinshed = false
       guard playable.isPlayableOniOS else {
-        reactToIncompatibleContentType(
-          contentType: playable.fileContentType ?? "",
-          playableDisplayTitle: playable.displayString
-        )
+        failCurrent(.unsupported)
         return
       }
       currentReplayGainValue = playable.replayGainTrackGain
       applyReplayGain()
       insertCachedPlayable(playable: playable)
+      guard currentPlayable == playable else { return }
       isPlaying = shouldPlaybackStart
       responder?.notifyItemPreparationFinished()
     } else if !isOfflineMode {
       currentPlayUrl = ""
-      nextPreloadedPlayable = nil
-      nextPreloadedUrl = ""
+      discardPreload()
+      isPreviousPlaylableFinshed = false
       guard playable.isPlayableOniOS else {
-        reactToIncompatibleContentType(
-          contentType: playable.fileContentType ?? "",
-          playableDisplayTitle: playable.displayString
-        )
+        failCurrent(.unsupported)
         return
       }
       if let radio = playable.asRadio {
@@ -440,42 +573,29 @@ class BackendAudioPlayer: NSObject {
         }
       }
 
-      Task { @MainActor in
+      player?.pause()
+      stopTimers()
+      isPlaying = shouldPlaybackStart
+      streamTask = Task { @MainActor in
+        guard !Task.isCancelled else { return }
         do {
           currentReplayGainValue = playable.replayGainTrackGain
           applyReplayGain()
           try await insertStreamPlayable(playable: playable)
           isPlaying = shouldPlaybackStart
-          if self.isAutoCachePlayedItems, !playable.isRadio,
+          if self.isAutoCachePlayedItems, !playable.usesWebDAVPlayback, !playable.isRadio,
              let accountInfo = playable.account?.info {
             self.getPlayableDownloaderCB(accountInfo).download(object: playable)
           }
           self.responder?.notifyItemPreparationFinished()
         } catch {
-          self.responder?.notifyErrorOccurred(error: error)
-          self.responder?.notifyItemPreparationFinished()
-          self.eventLogger.report(topic: "Player", error: error)
+          guard !Task.isCancelled else { return }
+          failCurrent(PlaybackFailure.classify(error))
         }
       }
     } else {
-      clearPlayer()
-      responder?.notifyItemPreparationFinished()
+      failCurrent(.offline)
     }
-  }
-
-  private func reactToIncompatibleContentType(contentType: String, playableDisplayTitle: String) {
-    clearPlayer()
-    eventLogger.info(
-      topic: "Player Info",
-      statusCode: .playerError,
-      message: L10n.tr(
-        "Content type \"%@\" of \"%@\" is not playable via fmusic.",
-        contentType,
-        playableDisplayTitle
-      ),
-      displayPopup: true
-    )
-    responder?.notifyItemPreparationFinished()
   }
 
   private func reactToInvalidRadioUrl(playableDisplayTitle: String) {
@@ -490,6 +610,16 @@ class BackendAudioPlayer: NSObject {
   }
 
   private func clearPlayer() {
+    recoveryTask?.cancel()
+    activeEntry = nil
+    queuedEntry = nil
+    failedPreload = nil
+    streamTask?.cancel()
+    streamTask = nil
+    preloadTask?.cancel()
+    preloadTask = nil
+    isErrorOccurred = false
+    isTriggerReinsertPlayableAllowed = true
     isPreviousPlaylableFinshed = true
     currentPreparedUrl = ""
     currentPlayUrl = ""
@@ -498,10 +628,9 @@ class BackendAudioPlayer: NSObject {
     currentMetadataDuration = 0.0
     currentPlayable = nil
     playType = nil
-    perloadedPlayType = nil
+    preloadedPlayType = nil
     seekTimeWhenStarted = nil
     isPlaying = false
-    playType = nil
 
     stopTimers()
     audioAnalyzer.stop()
@@ -513,17 +642,23 @@ class BackendAudioPlayer: NSObject {
     queueType: BackendAudioQueueType = .play
   ) {
     guard let fileURL = cacheProxy.getFileURL(forPlayable: playable) else {
+      if queueType == .queue {
+        discardPreload()
+        failedPreload = playable
+      } else {
+        failCurrent(.missing)
+      }
       return
     }
     if queueType == .play {
       playType = .cache
-      perloadedPlayType = nil
-      os_log(.default, "Play Cache: %s (%s)", playable.displayString, fileURL.absoluteString)
+      preloadedPlayType = nil
+      os_log(.default, "Play Cache")
     } else {
-      perloadedPlayType = .cache
-      os_log(.default, "Insert Cache: %s (%s)", playable.displayString, fileURL.absoluteString)
+      preloadedPlayType = .cache
+      os_log(.default, "Insert Cache")
     }
-    if playable.isSong { userStatistics.playedSong(isPlayedFromCache: true) }
+    if queueType == .play, playable.isSong { userStatistics.playedSong(isPlayedFromCache: true) }
     insert(playable: playable, withUrl: fileURL, queueType: queueType)
   }
 
@@ -546,9 +681,9 @@ class BackendAudioPlayer: NSObject {
       } else {
         if queueType == .play {
           playType = .stream
-          perloadedPlayType = nil
+          preloadedPlayType = nil
         } else {
-          perloadedPlayType = .stream
+          preloadedPlayType = .stream
         }
         guard let accountInfo = playable.account?.info else {
           throw BackendError.noCredentials
@@ -558,7 +693,19 @@ class BackendAudioPlayer: NSObject {
         return try await backendApi.generateUrl(forStreamingPlayable: playable.info)
       }
     }
+    PlaybackBandwidth.reserve(seconds: queueType == .play ? 4 : 2)
     let streamUrl = try await provideUrl()
+    try Task.checkCancellation()
+    if streamUrl.isFileURL {
+      let accessible = await Task.detached(priority: .userInitiated) {
+        FileManager.default.fileExists(atPath: streamUrl.path)
+      }.value
+      try Task.checkCancellation()
+      guard accessible else { throw PlaybackFailure.missing }
+    }
+    if queueType == .queue, nextPlayablePreloadCB?() != playable {
+      throw CancellationError()
+    }
 
     os_log(
       .default,
@@ -566,7 +713,7 @@ class BackendAudioPlayer: NSObject {
       queueType == .play ? "Play" : "Insert",
       playable.displayString
     )
-    if playable.isSong { userStatistics.playedSong(isPlayedFromCache: false) }
+    if queueType == .play, playable.isSong { userStatistics.playedSong(isPlayedFromCache: false) }
     insert(playable: playable, withUrl: streamUrl, queueType: queueType, httpHeaders: httpHeaders)
   }
 
@@ -577,7 +724,6 @@ class BackendAudioPlayer: NSObject {
     httpHeaders: [String: String] = [:]
   ) {
     if queueType == .play {
-      seekTimeWhenStarted = nil
       player?.pause()
       audioSessionHandler.configureBackgroundPlayback()
     }
@@ -588,13 +734,60 @@ class BackendAudioPlayer: NSObject {
     } else {
       asset = AVURLAsset(url: url)
     }
-    playInPlayer(asset: asset, queueType: queueType, httpHeaders: httpHeaders)
+    let capture = url.isFileURL ? nil : streamCapture(for: playable)
+    playInPlayer(asset: asset, queueType: queueType, httpHeaders: httpHeaders, capture: capture)
+  }
+
+  private func streamCapture(for playable: AbstractPlayable) -> StreamFileCapture? {
+    guard isAutoCachePlayedItems, playable.usesWebDAVPlayback, let song = playable.asSong,
+          !song.isSavedOffline, let info = song.account?.info, let path = song.url, song.size > 0
+    else { return nil }
+    let size = song.size
+    let id = song.id
+    let modified = song.addedDate
+    let objectID = song.objectID
+    let limit = FmusicKit.shared.storage.settings.user.cacheLimit
+    guard limit <= 0 || size <= limit else { return nil }
+    return StreamFileCapture(size: size) { [weak self] temporary in
+      Task { @MainActor in
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let storage = FmusicKit.shared.storage
+        guard let self, self.isAutoCachePlayedItems, storage.settings.accounts.allAccounts.contains(info),
+              let owner = storage.main.library.getAccount(ident: info.ident),
+              let track = storage.main.library.getSong(for: owner, id: id),
+              track.objectID == objectID, !track.managedObject.isDeleted,
+              track.url == path, track.size == size, track.addedDate == modified,
+              !track.isSavedOffline, !track.audioFileState(in: self.fileManager).usable,
+              let relative = self.fileManager.createRelPath(for: track),
+              let destination = self.fileManager.getAbsolutefmusicPath(relFilePath: relative)
+        else { return }
+        let limit = Int64(storage.settings.user.cacheLimit)
+        let fits = self.fileManager.getPlayableCacheSize(for: info) + Int64(size) <= limit
+        guard limit <= 0 || fits || (size <= limit && UserDefaults.standard.bool(
+          forKey: CacheFileManager.automaticEvictionDefaultsKey
+        )) else { return }
+        let old = track.relFilePath
+        do {
+          try self.fileManager.moveExcludedFromBackupItem(at: temporary, to: destination, accountInfo: info)
+          track.relFilePath = relative
+          do { try storage.main.context.save() }
+          catch {
+            track.relFilePath = old
+            try? self.fileManager.removeItem(at: destination, accountInfo: info)
+            throw error
+          }
+          self.updateCacheProtection()
+          NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
+          if limit > 0 && !fits { try await storage.async.maintainCache(for: info, action: .evict(limitBytes: limit)) }
+        } catch { os_log(.error, "WebDAV playback cache failed (%ld)", (error as NSError).code) }
+      }
+    }
   }
 
   private func playInPlayer(
     asset: AVURLAsset?,
     queueType: BackendAudioQueueType,
-    httpHeaders: [String: String] = [:]
+    httpHeaders: [String: String], capture: StreamFileCapture?
   ) {
     guard let asset = asset else {
       clearPlayer()
@@ -604,18 +797,10 @@ class BackendAudioPlayer: NSObject {
     switch queueType {
     case .play:
       currentPreparedUrl = asset.url.absoluteString
-      if httpHeaders.isEmpty {
-        player?.play(url: asset.url)
-      } else {
-        player?.play(url: asset.url, headers: httpHeaders)
-      }
+      activeEntry = player?.play(url: asset.url, headers: httpHeaders, capture: capture)
     case .queue:
       nextPreloadedUrl = asset.url.absoluteString
-      if httpHeaders.isEmpty {
-        player?.queue(url: asset.url)
-      } else {
-        player?.queue(url: asset.url, headers: httpHeaders)
-      }
+      queuedEntry = player?.queue(url: asset.url, headers: httpHeaders, capture: capture)
     }
   }
 
@@ -732,8 +917,11 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
     player: AudioStreaming.AudioPlayer,
     with entryId: AudioStreaming.AudioEntryId
   ) {
+    let token = entryId.unique
     let entryID = entryId.id
+    let source = ObjectIdentifier(player)
     Task { @MainActor in
+      guard self.player.map(ObjectIdentifier.init) == source, activeEntry == token else { return }
       didStartPlaying(url: entryID)
     }
   }
@@ -756,9 +944,12 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
         audioAnalyzer.stop()
       }
 
+      isErrorOccurred = false
       if let seekTimeWhenStarted {
         self.seekTimeWhenStarted = nil
-        player?.seek(to: seekTimeWhenStarted)
+        if let target = Self.seekPosition(seekTimeWhenStarted, duration: duration) {
+          player?.seek(to: target)
+        }
       }
       // the bar and lyrics share the player clock; push the landed position right away
       if pendingSeekTime != nil { notifyCurrentTime() }
@@ -774,7 +965,22 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
     player: AudioStreaming.AudioPlayer,
     with newState: AudioStreaming.AudioPlayerState,
     previous: AudioStreaming.AudioPlayerState
-  ) {}
+  ) {
+    guard newState == .bufferring else { return }
+    let source = ObjectIdentifier(player)
+    Task { @MainActor [weak self] in
+      guard let self, self.player.map(ObjectIdentifier.init) == source, playType == .stream,
+            self.player?.getState() == .bufferring else { return }
+      PlaybackBandwidth.reserve(seconds: 3)
+    }
+  }
+
+  nonisolated static func shouldAdvance(
+    current: String, finished: String, reason: AudioStreaming.AudioPlayerStopReason
+  ) -> Bool {
+    // Gapless transitions report .none when another entry is already playing.
+    !current.isEmpty && current == finished && (reason == .eof || reason == .none)
+  }
 
   nonisolated func audioPlayerDidFinishPlaying(
     player: AudioStreaming.AudioPlayer,
@@ -783,12 +989,16 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
     progress: Double,
     duration: Double
   ) {
+    let token = entryId.unique
     let entryID = entryId.id
+    let source = ObjectIdentifier(player)
     Task { @MainActor in
-      if self.currentPlayUrl == entryID {
-        self.currentPlayUrl = ""
-        self.itemFinishedPlaying()
-      }
+      guard self.player.map(ObjectIdentifier.init) == source,
+            activeEntry == token,
+            Self.shouldAdvance(current: currentPlayUrl, finished: entryID, reason: stopReason)
+      else { return }
+      currentPlayUrl = ""
+      itemFinishedPlaying()
     }
   }
 
@@ -796,8 +1006,33 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
     player: AudioStreaming.AudioPlayer,
     error: AudioStreaming.AudioPlayerError
   ) {
+    audioPlayerUnexpectedError(player: player, error: error, entry: nil)
+  }
+
+  nonisolated func audioPlayerUnexpectedError(
+    player: AudioStreaming.AudioPlayer, error: AudioStreaming.AudioPlayerError, entry: UUID?
+  ) {
+    let source = ObjectIdentifier(player)
     Task { @MainActor in
+      guard self.player.map(ObjectIdentifier.init) == source,
+            entry == nil || entry == activeEntry,
+            !currentPlayUrl.isEmpty || !currentPreparedUrl.isEmpty else { return }
       self.handleError(error: error)
+    }
+  }
+
+  nonisolated func audioPlayerPreloadFailed(
+    player: AudioStreaming.AudioPlayer,
+    entry: AudioStreaming.AudioEntryId
+  ) {
+    let source = ObjectIdentifier(player)
+    let token = entry.unique
+    let url = entry.id
+    Task { @MainActor in
+      guard self.player.map(ObjectIdentifier.init) == source, hasReadyPreload,
+            queuedEntry == token, url == nextPreloadedUrl else { return }
+      failedPreload = nextPreloadedPlayable
+      discardPreload(alreadyRemoved: true)
     }
   }
 
@@ -805,8 +1040,13 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
     player: AudioStreaming.AudioPlayer,
     queuedItems: [AudioStreaming.AudioEntryId]
   ) {
+    // A seek can flush pending entries while the current track keeps playing.
+    let source = ObjectIdentifier(player)
+    let cancelled = queuedItems.map(\.unique)
     Task { @MainActor in
-      self.currentPlayUrl = ""
+      guard self.player.map(ObjectIdentifier.init) == source, hasReadyPreload,
+            let queuedEntry, cancelled.contains(queuedEntry) else { return }
+      discardPreload(alreadyRemoved: true)
     }
   }
 
@@ -814,8 +1054,45 @@ extension BackendAudioPlayer: AudioStreaming.AudioPlayerDelegate {
     player: AudioStreaming.AudioPlayer,
     metadata: [String: String]
   ) {
+    let source = ObjectIdentifier(player)
     Task { @MainActor in
+      guard self.player.map(ObjectIdentifier.init) == source else { return }
       self.responder?.didReadStreamMetadata(metadata)
     }
   }
+}
+
+/// A short head start for stream preparation, then limit background concurrency.
+/// Leases expire automatically on pause, cancellation or a failed request.
+@MainActor
+enum PlaybackBandwidth {
+  static var streamingUntil = ContinuousClock.now
+  private static var reservedUntil = ContinuousClock.now
+
+  static func reserve(seconds: Int) {
+    reservedUntil = max(reservedUntil, .now.advanced(by: .seconds(seconds)))
+  }
+
+  static func yieldForPlayback() async throws {
+    // Repeated seeks may extend the lease. Permit one background unit after six seconds.
+    let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+    while reservedUntil > .now && deadline > .now {
+      try await Task.sleep(until: min(deadline, reservedUntil), clock: .continuous)
+    }
+    try Task.checkCancellation()
+  }
+
+  static func batchSize(_ maximum: Int) async throws -> Int {
+    try await yieldForPlayback()
+    if reservedUntil > .now { return 1 }
+    return streamingUntil > .now ? min(2, maximum) : maximum
+  }
+
+  nonisolated static func preloadLead(crossfade: Double, cellular: Bool) -> Double {
+    max(cellular ? 18 : 12, crossfade + (cellular ? 12 : 8))
+  }
+}
+
+extension AbstractPlayable {
+  var usesWebDAVPlayback: Bool { asSong?.id.hasPrefix("webdav_song_") == true }
 }

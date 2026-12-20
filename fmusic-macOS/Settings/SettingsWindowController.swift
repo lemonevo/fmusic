@@ -25,7 +25,8 @@ private final class EventMonitor {
 
   init() {
     monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      self?.handler?(event) ?? event
+      guard let handler = self?.handler else { return event }
+      return handler(event)
     }
   }
 
@@ -83,7 +84,15 @@ final class SettingsWindowController: NSWindowController {
     // only an unhandled Escape with the settings window key closes it.
     escapeMonitor.handler = { [weak self] event in
       guard let window = self?.window, window.isKeyWindow,
-            event.keyCode == 53 else { return nil }
+            let settings = window.contentViewController as? SettingsViewController else { return event }
+      if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+         event.charactersIgnoringModifiers?.lowercased() == "f" {
+        settings.focusSearch()
+        return nil
+      }
+      guard event.keyCode == 53 else { return event }
+      if settings.dismissSearch() { return nil }
+      if window.firstResponder is NSTextView { return event }
       window.performClose(nil)
       return nil
     }

@@ -538,7 +538,7 @@ final class AudioFileStreamProcessor {
     return status
   }
 
-  func processSeek() {
+  func processSeek(to target: Double) {
     guard let readingEntry = playerContext.audioReadingEntry else {
       return
     }
@@ -565,7 +565,7 @@ final class AudioFileStreamProcessor {
     guard duration > 0.0 else { return }
 
     var seekByteOffset =
-      Int64(dataOffset + (readingEntry.seekRequest.time / duration) * dataLengthInBytes)
+      Int64(dataOffset + (target / duration) * dataLengthInBytes)
 
     if seekByteOffset > readingEntry
       .length - (2 * Int(readingEntry.processedPacketsState.bufferSize)) {
@@ -576,14 +576,14 @@ final class AudioFileStreamProcessor {
     }
 
     readingEntry.lock.lock()
-    readingEntry.seekTime = readingEntry.seekRequest.time
+    readingEntry.seekTime = target
     readingEntry.lock.unlock()
 
     let bitrate = readingEntry.calculatedBitrate()
     os_log(
       .debug,
       "Seek: time=%.3f duration=%.3f dataOffset=%.0f dataLength=%.0f bitrate=%.0f offset=%lld length=%d format=%d",
-      readingEntry.seekRequest.time,
+      target,
       duration,
       dataOffset,
       dataLengthInBytes,
@@ -595,7 +595,7 @@ final class AudioFileStreamProcessor {
     if readingEntry.packetDuration > 0, bitrate > 0 {
       var ioFlags = AudioFileStreamSeekFlags(rawValue: 0)
       var packetsAlignedByteOffset: Int64 = 0
-      let seekPacket = Int64(floor(readingEntry.seekRequest.time / readingEntry.packetDuration))
+      let seekPacket = Int64(floor(target / readingEntry.packetDuration))
 
       let seekStatus = AudioFileStreamSeek(stream, seekPacket, &packetsAlignedByteOffset, &ioFlags)
       let dataOffset = Int64(readingEntry.audioStreamState.dataOffset)
@@ -616,7 +616,7 @@ final class AudioFileStreamProcessor {
       flacSeekLock.lock()
       flacSeekCorrection = FlacSeekCorrection(
         entry: readingEntry,
-        requestedTime: readingEntry.seekRequest.time,
+        requestedTime: target,
         byteOffset: seekByteOffset,
         attempts: 0,
         blockSize: 0,

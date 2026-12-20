@@ -30,6 +30,7 @@ import MediaPlayer
 
 @MainActor
 public protocol MusicPlayable: AnyObject {
+  func errorOccurred(error: Error)
   func didStartPlayingFromBeginning()
   func didStartPlaying()
   func didPause()
@@ -53,7 +54,7 @@ extension MusicPlayable {
   func didShuffleChange() {}
   func didRepeatChange() {}
   func didPlaybackRateChange() {}
-  func errorOccurred(error: Error) {}
+  public func errorOccurred(error: Error) {}
 }
 
 // MARK: - RadioNowPlayingInfo

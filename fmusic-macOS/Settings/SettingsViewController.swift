@@ -30,7 +30,9 @@ final class SettingsViewController: NSViewController {
   private let separatorView = SettingsBackgroundView()
 
   private var currentPage: SettingsPage?
-  private var currentPageViewController: NSViewController?
+  private var currentPageViewController: SettingsPageViewController?
+  private let heading = NSTextField(labelWithString: "")
+  private var sectionPicker: SettingsSegmentedControl?
   private var transitionToken = 0
 
   override func loadView() {
@@ -50,6 +52,10 @@ final class SettingsViewController: NSViewController {
     root.addSubview(contentBackground)
     root.addSubview(sidebarViewController.view)
     root.addSubview(separatorView)
+    heading.font = MacTheme.largeTitleFont
+    heading.textColor = .labelColor
+    heading.translatesAutoresizingMaskIntoConstraints = false
+    contentBackground.addSubview(heading)
 
     let sidebarLeading = sidebarViewController.view.leadingAnchor.constraint(
       equalTo: root.leadingAnchor
@@ -58,6 +64,8 @@ final class SettingsViewController: NSViewController {
       equalTo: separatorView.trailingAnchor
     )
     NSLayoutConstraint.activate([
+      heading.leadingAnchor.constraint(equalTo: contentBackground.leadingAnchor, constant: 48),
+      heading.centerYAnchor.constraint(equalTo: contentBackground.topAnchor, constant: 66),
       sidebarViewController.view.topAnchor.constraint(equalTo: root.topAnchor),
       sidebarLeading,
       sidebarViewController.view.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -81,33 +89,72 @@ final class SettingsViewController: NSViewController {
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    sidebarViewController.onSelectionChanged = { [weak self] page in
+    sidebarViewController.onSelectionChanged = { [weak self] page, title in
       self?.show(page: page, animated: true)
+      if let title { self?.currentPageViewController?.reveal(title) }
     }
     sidebarViewController.select(page: .general)
     show(page: .general, animated: false)
+  }
+
+  func showLibrarySources() {
+    _ = dismissSearch()
+    sidebarViewController.select(page: .account)
+    show(page: .account, animated: false)
+  }
+
+  func focusSearch() { sidebarViewController.focusSearch() }
+
+  func dismissSearch() -> Bool { sidebarViewController.dismissSearch() }
+
+  private func updateHeading(for page: SettingsPage) {
+    heading.stringValue = page.categoryTitle
+    let sections = page.sections
+    if currentPage?.category == page.category {
+      sectionPicker?.selectedSegment = sections.firstIndex(of: page) ?? 0
+      return
+    }
+    sectionPicker?.removeFromSuperview()
+    sectionPicker = nil
+    guard sections.count > 1 else { return }
+    let picker = SettingsSegmentedControl(
+      labels: sections.map(\.title), selectedIndex: sections.firstIndex(of: page) ?? 0
+    ) { [weak self] index in
+      guard sections.indices.contains(index) else { return }
+      self?.show(page: sections[index], animated: true)
+    }
+    picker.setAccessibilityLabel(page.categoryTitle)
+    picker.translatesAutoresizingMaskIntoConstraints = false
+    contentBackground.addSubview(picker)
+    NSLayoutConstraint.activate([
+      picker.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
+      picker.trailingAnchor.constraint(equalTo: contentBackground.trailingAnchor, constant: -48),
+      picker.leadingAnchor.constraint(greaterThanOrEqualTo: heading.trailingAnchor, constant: 12),
+    ])
+    sectionPicker = picker
   }
 
   // MARK: - Page switching
 
   private func show(page: SettingsPage, animated: Bool) {
     guard currentPage != page else { return }
+    updateHeading(for: page)
     currentPage = page
     transitionToken += 1
     let token = transitionToken
 
     let outgoing = currentPageViewController
     let controller = page.makeViewController()
+    addChild(controller)
     controller.view.wantsLayer = true
     controller.view.translatesAutoresizingMaskIntoConstraints = false
     contentBackground.addSubview(controller.view)
     NSLayoutConstraint.activate([
-      controller.view.topAnchor.constraint(equalTo: contentBackground.topAnchor),
+      controller.view.topAnchor.constraint(equalTo: contentBackground.topAnchor, constant: 88),
       controller.view.leadingAnchor.constraint(equalTo: contentBackground.leadingAnchor),
       controller.view.trailingAnchor.constraint(equalTo: contentBackground.trailingAnchor),
       controller.view.bottomAnchor.constraint(equalTo: contentBackground.bottomAnchor),
     ])
-    addChild(controller)
     currentPageViewController = controller
 
     let shouldAnimate = animated

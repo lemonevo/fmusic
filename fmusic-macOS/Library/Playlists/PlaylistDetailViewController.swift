@@ -39,16 +39,8 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
   private let scrollView = NSScrollView()
   private let headerView = NSView()
 
+  private var entries: [PlaylistItem] = []
   private var playables: [AbstractPlayable] = []
-
-  private enum Column {
-    static let artwork = NSUserInterfaceItemIdentifier("playlistDetailArtwork")
-    static let title = NSUserInterfaceItemIdentifier("playlistDetailTitle")
-    static let artist = NSUserInterfaceItemIdentifier("playlistDetailArtist")
-    static let album = NSUserInterfaceItemIdentifier("playlistDetailAlbum")
-    static let duration = NSUserInterfaceItemIdentifier("playlistDetailDuration")
-    static let menu = NSUserInterfaceItemIdentifier("playlistDetailMenu")
-  }
 
   init(playlist: Playlist) {
     self.playlist = playlist
@@ -248,9 +240,8 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
   private func reloadSongs() {
     let library = FmusicKit.shared.storage.main.library
     let items = library.getPlaylistItems(playlist: playlist)
-    playables = items.compactMap {
-      PlaylistItem(library: library, managedObject: $0).playable
-    }
+    entries = items.map { PlaylistItem(library: library, managedObject: $0) }
+    playables = entries.map(\.playable)
 
     nameLabel.stringValue = playlist.name
     let totalDuration = playables.reduce(0) { $0 + Int($1.duration) }
@@ -259,25 +250,10 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
     artworkView.image = LMLibraryArtwork.image(for: playlist, setting: librarySetting)
 
     tableView.reloadData()
-    emptyLabel.stringValue = L10n.tr("No Results")
+    playButton.isEnabled = !playables.isEmpty
+    shuffleButton.isEnabled = !playables.isEmpty
+    emptyLabel.stringValue = L10n.tr("This playlist is empty.")
     emptyLabel.isHidden = !playables.isEmpty
-  }
-
-  override func viewDidLayout() {
-    super.viewDidLayout()
-    let width = scrollView.contentSize.width
-    guard width > 240 else { return }
-    let flexible = max(120, width - (46 + 60 + 36))
-    for (identifier, fraction, minWidth) in [
-      (Column.title, 0.42, 120.0),
-      (Column.artist, 0.24, 80.0),
-      (Column.album, 0.34, 90.0),
-    ] {
-      guard let column = tableView.tableColumns.first(where: { $0.identifier == identifier })
-      else { continue }
-      column.minWidth = minWidth
-      column.width = flexible * fraction
-    }
   }
 
   // MARK: - Actions
@@ -302,10 +278,8 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
   @objc
   private func playShuffled() {
     guard !playables.isEmpty else { return }
-    var shuffled = playables
-    shuffled.shuffle()
-    FmusicKit.shared.player.play(
-      context: PlayContext(containable: playlist, index: 0, playables: shuffled)
+    FmusicKit.shared.player.playShuffled(
+      context: PlayContext(containable: playlist, index: 0, playables: playables)
     )
   }
 
@@ -319,33 +293,19 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
   }
 
   private func makeMenu(for row: Int) -> NSMenu? {
-    guard row >= 0, row < playables.count else { return nil }
-    let menu = NSMenu()
-    let playItem = NSMenuItem(
-      title: L10n.tr("Play"),
-      action: #selector(menuPlay(_:)),
-      keyEquivalent: ""
-    )
-    playItem.target = self
-    playItem.tag = row
-    menu.addItem(playItem)
-    let queueItem = NSMenuItem(
-      title: L10n.tr("Add to Queue"),
-      action: #selector(menuQueue(_:)),
-      keyEquivalent: ""
-    )
-    queueItem.target = self
-    queueItem.tag = row
-    menu.addItem(queueItem)
+    guard entries.indices.contains(row) else { return nil }
+    let entry = entries[row]
+    let menu = LibraryMenu.track(playables[row]) { [weak self] in
+      guard let self, let index = entries.firstIndex(where: { $0.objectID == entry.objectID }) else { return }
+      play(row: index)
+    }
     menu.addItem(.separator())
-    let removeItem = NSMenuItem(
-      title: L10n.tr("Remove"),
-      action: #selector(menuRemoveFromPlaylist(_:)),
-      keyEquivalent: ""
-    )
-    removeItem.target = self
-    removeItem.tag = row
-    menu.addItem(removeItem)
+    LibraryMenu.addAction(L10n.tr("Remove from Playlist"), to: menu) { [weak self] in
+      guard let self, !entry.managedObject.isDeleted,
+            let index = playlist.getFirstIndex(item: entry) else { return }
+      playlist.remove(at: index)
+      FmusicKit.shared.notificationHandler.post(name: .librarySongsSynced, object: nil, userInfo: nil)
+    }
     return menu
   }
 
@@ -357,26 +317,6 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
       at: NSPoint(x: sender.bounds.midX, y: sender.bounds.minY - 4),
       in: sender
     )
-  }
-
-  @objc
-  private func menuPlay(_ sender: NSMenuItem) {
-    play(row: sender.tag)
-  }
-
-  @objc
-  private func menuQueue(_ sender: NSMenuItem) {
-    guard sender.tag >= 0, sender.tag < playables.count else { return }
-    FmusicKit.shared.player.insertUserQueue(playables: [playables[sender.tag]])
-  }
-
-  @objc
-  private func menuRemoveFromPlaylist(_ sender: NSMenuItem) {
-    guard sender.tag >= 0, sender.tag < playables.count else { return }
-    playlist.remove(at: sender.tag)
-    FmusicKit.shared.storage.main.saveContext()
-    FmusicKit.shared.notificationHandler.post(name: .librarySongsSynced, object: nil, userInfo: nil)
-    reloadSongs()
   }
 
   // MARK: - NSTableViewDataSource
@@ -411,65 +351,6 @@ final class PlaylistDetailViewController: NSViewController, NSTableViewDataSourc
       target: self,
       menuAction: #selector(rowMenuPressed(_:))
     )
-    return cell
-  }
-
-  private func menuButton(row: Int) -> NSView {
-    let button = NSButton()
-    button.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
-    button.isBordered = false
-    button.bezelStyle = .regularSquare
-    button.imagePosition = .imageOnly
-    button.contentTintColor = .secondaryLabelColor
-    button.target = self
-    button.action = #selector(rowMenuPressed(_:))
-    button.tag = row
-    button.translatesAutoresizingMaskIntoConstraints = false
-    button.widthAnchor.constraint(equalToConstant: 24).isActive = true
-    button.heightAnchor.constraint(equalToConstant: 24).isActive = true
-    let wrapper = NSView()
-    wrapper.addSubview(button)
-    NSLayoutConstraint.activate([
-      button.centerXAnchor.constraint(equalTo: wrapper.centerXAnchor),
-      button.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor),
-    ])
-    return wrapper
-  }
-
-  private func textCell(
-    _ identifier: NSUserInterfaceItemIdentifier,
-    text: String,
-    font: NSFont,
-    color: NSColor,
-    alignment: NSTextAlignment
-  )
-    -> NSTableCellView {
-    let cell = tableView.makeView(withIdentifier: identifier, owner: self) as?
-      NSTableCellView ?? makeTextCell(identifier)
-    if let label = cell.textField {
-      label.stringValue = text
-      label.font = font
-      label.textColor = color
-      label.alignment = alignment
-    }
-    return cell
-  }
-
-  private func makeTextCell(_ identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-    let cell = NSTableCellView()
-    cell.identifier = identifier
-    let label = NSTextField(labelWithString: "")
-    label.font = MacTheme.bodyFont
-    label.lineBreakMode = .byTruncatingTail
-    label.maximumNumberOfLines = 1
-    label.translatesAutoresizingMaskIntoConstraints = false
-    cell.addSubview(label)
-    cell.textField = label
-    NSLayoutConstraint.activate([
-      label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-      label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-      label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-    ])
     return cell
   }
 }

@@ -57,8 +57,12 @@ final class PlaybackClock: MusicPlayable {
     guard timer == nil, !handlers.isEmpty, player.isPlaying else { return }
     let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) {
       [weak self] _ in
-      Task { @MainActor in
+      MainActor.assumeIsolated {
         guard let self else { return }
+        guard self.player.isPlaying else {
+          self.stop()
+          return
+        }
         for handler in self.handlers.values { handler() }
       }
     }

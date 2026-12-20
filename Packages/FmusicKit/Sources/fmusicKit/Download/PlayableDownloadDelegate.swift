@@ -46,7 +46,7 @@ final class PlayableDownloadDelegate: DownloadManagerDelegate {
   }
 
   var parallelDownloadsCount: Int {
-    4
+    1
   }
 
   var httpHeaders: [String: String] {
@@ -137,6 +137,7 @@ final class PlayableDownloadDelegate: DownloadManagerDelegate {
         managedObject: asyncCompanion.context
           .object(with: playableInfo.objectID) as! AbstractPlayableMO
       )
+      guard !playableAsync.isSavedOffline else { return }
       playableAsync.contentTypeTranscoded = fileMimeType
       // transcoding info needs to available to generate a correct file extension
       guard let relFilePath = CacheFileManager.shared.createRelPath(for: playableAsync),

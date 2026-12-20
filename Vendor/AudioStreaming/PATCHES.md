@@ -83,3 +83,19 @@ Re-apply these patches and bump the revision above. Keep the dependency pointing
 `AUAudioUnitBusArray.isEmpty` is not available when the package is compiled for the test
 target with the current Catalyst SDK. `count > 0` is equivalent and keeps `build-for-testing`
 working.
+
+## Remote playback and queued tracks
+
+RemoteAudioSource owns retries for transient failures during the initial range probe
+and playback. It waits 1, 2 and 4 seconds, invalidates callbacks on close or seek,
+and checks the HTTP range before passing resumed data to the decoder. A failed
+preload with no queued PCM is removed separately from the playing entry. Keep
+the AudioPlayerDelegate callback in sync with BackendAudioPlayer when upgrading.
+The URLProtocol fixtures are in Packages/FmusicKit/Tests/FmusicKitTests/RemotePlaybackTests.swift.
+
+## Stream lifetime
+
+NetworkDataStream unregisters from NetworkingClient on cancellation or completion.
+RemoteMp4Restructure shares the source generation lock and cancels both header and
+tail requests when the source closes. The previous standalone Retrier is unused
+after the bounded retry change and has been removed.

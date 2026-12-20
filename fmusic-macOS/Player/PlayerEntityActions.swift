@@ -29,36 +29,62 @@ final class PlayerEntityActions {
 
   var currentSong: Song? { player.currentlyPlaying?.asSong }
 
+  /// Capture the displayed song once so a track change cannot redirect an open menu.
+  func playbackMenu(song: Song?, anchor: NSView) -> NSMenu {
+    let menu = NSMenu()
+    if let song {
+      LibraryMenu.addCollectionActions(song, to: menu)
+      menu.addPlayerAction(L10n.tr("Share"), symbol: "square.and.arrow.up") { [weak self, weak anchor] in
+        guard let anchor, !song.managedObject.isDeleted else { return }
+        self?.share(song, relativeTo: anchor)
+      }
+      LibraryMenu.addNavigation(song, to: menu)
+      menu.addItem(.separator())
+      LibraryMenu.addDetails(song, to: menu)
+    }
+    menu.addPlayerAction(L10n.tr("Desktop Lyrics"), symbol: "text.bubble",
+                         checked: storage.settings.user.isDesktopLyricsEnabled) { [weak self] in
+      self?.toggleDesktopLyrics()
+    }
+    menu.addItem(.separator())
+    if song != nil {
+      menu.addPlayerAction(L10n.tr("Instant Mix"), symbol: "sparkles") { [weak self] in
+        self?.instantMix()
+      }
+    }
+    return menu
+  }
+
   func instantMix() {
     if let url = URL(string: "fmusic://x-callback-url/playRandomSongs") {
       NSWorkspace.shared.open(url)
     }
   }
 
-  func showAlbum() {
-    guard let album = currentSong?.album else { return }
-    AppDelegate.sharedAppDelegate?
-      .mainWindowController?
-      .mainViewController?
-      .openAlbum(album)
-  }
-
-  func showArtist() {
-    guard let artist = currentSong?.artist else { return }
-    AppDelegate.sharedAppDelegate?
-      .mainWindowController?
-      .mainViewController?
-      .openArtist(artist)
-  }
-
   func toggleDesktopLyrics() {
     AppDelegate.sharedAppDelegate?.toggleDesktopLyrics(nil)
   }
 
-  func matchOnlineLyrics() {
-    guard let song = currentSong else { return }
+  func matchOnlineLyrics(for target: Song? = nil) {
+    guard let song = target ?? currentSong else { return }
+    let service = OnlineLyricsService.shared
+    let manual = service.hasManualLyrics(for: song)
+    if manual {
+      let alert = NSAlert()
+      alert.messageText = L10n.tr("Replace manually selected lyrics?")
+      alert.informativeText = L10n.tr("Automatic matching will resume only if a new match is saved.")
+      alert.addButton(withTitle: L10n.tr("Match Online Lyrics"))
+      alert.addButton(withTitle: L10n.tr("Cancel"))
+      guard alert.runModal() == .alertFirstButtonReturn else { return }
+    }
     Task { @MainActor in
-      _ = await OnlineLyricsService.shared.matchLyrics(for: song, force: true)
+      let matched = await service.matchLyrics(for: song, force: true, replacingManual: manual)
+      if !matched {
+        let alert = NSAlert()
+        alert.messageText = L10n.tr("Lyrics were not replaced.")
+        alert.informativeText = L10n.tr("Check your connection or select a recording in Lyrics Search.")
+        alert.runModal()
+      }
     }
   }
 
@@ -69,11 +95,11 @@ final class PlayerEntityActions {
   }
 
   func canDownload(_ song: Song) -> Bool {
-    guard let account = song.account,
+    guard song.account != nil,
           !storage.settings.user.isOfflineMode,
           song.isDownloadAvailable
     else { return false }
-    return !song.isCached
+    return !song.audioFileState().usable && !song.id.hasPrefix("local_song_")
   }
 
   func download(_ song: Song) {

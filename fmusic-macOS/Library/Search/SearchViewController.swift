@@ -45,12 +45,11 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
 
   private var query = ""
   private var rows: [Row] = []
-  private var pendingSearch: DispatchWorkItem?
-  private var searchGeneration = 0
+  private var pendingSearch: Task<Void, Never>?
+  private var lyricsTask: Task<Void, Never>?
 
   private struct LyricCandidate: Sendable {
     let objectID: NSManagedObjectID
-    let identifier: String
     let path: String
   }
 
@@ -154,7 +153,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
     )
     NotificationCenter.default.addObserver(
       self,
-      selector: #selector(libraryChanged),
+      selector: #selector(accountChanged),
       name: .accountActiveChanged,
       object: nil
     )
@@ -169,10 +168,22 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
 
   @objc
   private func libraryChanged() {
+    scheduleSearch()
+  }
+
+  @objc
+  private func accountChanged() {
+    show(rows: [])
     reloadResults()
   }
 
-  private func reloadResults() {
+  private func scheduleSearch() {
+    reloadResults(delay: query.isEmpty ? 0 : 180)
+  }
+
+  private func reloadResults(delay: Int = 0) {
+    pendingSearch?.cancel()
+    lyricsTask?.cancel()
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let accountInfo = storage.settings.accounts.active else {
       showEmptyState(
@@ -185,31 +196,32 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
     let library = storage.main.library
 
     guard !trimmed.isEmpty else {
-      let history = library.getSearchHistory(for: account)
+      var seen = Set<String>()
+      let history = library.getSearchHistory(for: account).compactMap { item -> Row? in
+        guard let containable = item.searchedPlayableContainable else { return nil }
+        let text = ((containable as? AbstractPlayable)?.title ?? containable.name)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, seen.insert(text).inserted else { return nil }
+        return .history(text)
+      }
       if history.isEmpty {
         showEmptyState(
           L10n.tr("No Search History"),
           detail: L10n.tr("Your search history will appear here.")
         )
       } else {
-        var rows: [Row] = [.header(L10n.tr("Recent Searches"))]
-        rows += history.compactMap { item -> Row? in
-          guard let containable = item.searchedPlayableContainable else { return nil }
-          let text = (containable as? AbstractPlayable)?.title ?? containable.name
-          return text.isEmpty ? nil : .history(text)
-        }
-        show(rows: rows)
+        show(rows: [.header(L10n.tr("Recent Searches"))] + history)
       }
       return
     }
 
-    searchGeneration += 1
-    let generation = searchGeneration
     let accountID = account.managedObject.objectID
 
-    Task { [weak self] in
-      guard let self else { return }
-      let ids = try? await self.storage.async.performAndGet { companion
+    pendingSearch = Task { [weak self] in
+      if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
+      guard !Task.isCancelled, let storage = self?.storage,
+            storage.settings.accounts.active == accountInfo else { return }
+      let ids = try? await storage.async.performAndGet { companion
         -> SearchResultIDs in
         let asyncAccount = companion.library.getAccount(managedObjectId: accountID)
         let artists = companion.library.searchArtists(
@@ -242,10 +254,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
           songs: songs.map(\.managedObject.objectID)
         )
       }
-      guard generation == self.searchGeneration else { return }
-      guard self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else {
-        return
-      }
+      guard !Task.isCancelled, let self, storage.settings.accounts.active == accountInfo,
+            self.query == trimmed else { return }
       self.applySearchResults(
         ids ?? SearchResultIDs(),
         query: trimmed,
@@ -299,13 +309,12 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
 
     // Lyrics are stored as sidecar files, so they cannot be part of the Core Data
     // predicate. Scan them off the main thread and append a "Lyrics" section.
-    let knownSongIDs = Set(songs.map(\.identifier))
-    Task { [weak self] in
+    let knownSongIDs = Set(ids.songs)
+    lyricsTask = Task { [weak self] in
       await self?.searchLyrics(
         query: query,
         accountInfo: accountInfo,
-        excluding: knownSongIDs,
-        baseRows: rows
+        excluding: knownSongIDs
       )
     }
   }
@@ -315,10 +324,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
   private func searchLyrics(
     query: String,
     accountInfo: AccountInfo,
-    excluding knownSongIDs: Set<String>,
-    baseRows: [Row]
+    excluding knownSongIDs: Set<NSManagedObjectID>
   ) async {
-    guard let accountID = storage.settings.accounts.active == accountInfo
+    guard !Task.isCancelled, let accountID = storage.settings.accounts.active == accountInfo
       ? storage.main.library.getAccount(info: accountInfo).managedObject.objectID
       : nil
     else { return }
@@ -326,10 +334,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
     let candidates = (try? await storage.async.performAndGet { companion
       -> [LyricCandidate] in
       let account = companion.library.getAccount(managedObjectId: accountID)
-      return companion.library.getSongs(for: account).compactMap { song in
-        let identifier = song.identifier
-        guard !identifier.isEmpty,
-              !knownSongIDs.contains(identifier),
+      return try companion.library.songsWithLyrics(for: account).compactMap { song in
+        guard !knownSongIDs.contains(song.managedObject.objectID),
               let rel = song.lyricsRelFilePath,
               let absolute = CacheFileManager.shared.getAbsolutefmusicPath(
                 relFilePath: rel
@@ -337,20 +343,20 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
         else { return nil }
         return LyricCandidate(
           objectID: song.managedObject.objectID,
-          identifier: identifier,
           path: absolute.path
         )
       }
     }) ?? []
-    guard !candidates.isEmpty else { return }
+    guard !Task.isCancelled, !candidates.isEmpty else { return }
 
     let needle = query.folding(
       options: [.caseInsensitive, .diacriticInsensitive],
       locale: .current
     )
-    let matched: [LyricCandidate] = await Task.detached(priority: .userInitiated) {
+    let scan = Task.detached(priority: .utility) { () -> [LyricCandidate] in
       var result = [LyricCandidate]()
       for candidate in candidates {
+        guard !Task.isCancelled else { return [] }
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: candidate.path)),
               let text = String(data: data, encoding: .utf8)
               ?? String(data: data, encoding: .utf16)
@@ -365,12 +371,14 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
         }
       }
       return result
-    }.value
-
-    let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !matched.isEmpty,
-          self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedQuery
-    else { return }
+    }
+    let matched = await withTaskCancellationHandler {
+      await scan.value
+    } onCancel: {
+      scan.cancel()
+    }
+    guard !Task.isCancelled, !matched.isEmpty, self.query == query,
+          storage.settings.accounts.active == accountInfo else { return }
     let context = storage.main.context
     let matchedSongs = matched.compactMap { candidate
       -> Song? in
@@ -380,10 +388,14 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
       return Song(managedObject: songMO)
     }
     guard !matchedSongs.isEmpty else { return }
-    var updated = baseRows
-    updated.append(.header(L10n.tr("Lyrics")))
-    updated += matchedSongs.map(Row.song)
-    show(rows: updated)
+    let additions: [Row] = [.header(L10n.tr("Lyrics"))] + matchedSongs.map(Row.song)
+    if rows.isEmpty {
+      show(rows: additions)
+    } else {
+      let start = rows.count
+      rows += additions
+      tableView.insertRows(at: IndexSet(integersIn: start ..< rows.count), withAnimation: [])
+    }
   }
 
   private func show(rows: [Row]) {
@@ -426,7 +438,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
     case .header:
       return
     case let .history(text):
-      query = text
+      query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      MainViewController.current?.refreshSearchText(for: self)
       reloadResults()
     case let .song(song):
       player.play(context: PlayContext(name: L10n.tr("Songs"), playables: [song]))
@@ -434,102 +447,45 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
       MainViewController.current?.openAlbum(album)
     case let .artist(artist):
       MainViewController.current?.openArtist(artist)
-    case .playlist:
-      return
+    case let .playlist(playlist):
+      MainViewController.current?.push(PlaylistDetailViewController(playlist: playlist), title: playlist.name)
     }
   }
 
   private func makeMenu(for row: Int) -> NSMenu? {
     guard rows.indices.contains(row) else { return nil }
     switch rows[row] {
-    case .header, .history, .playlist:
+    case .header, .history:
       return nil
-    case .artist:
+    case let .artist(artist):
       let menu = NSMenu()
-      let openItem = NSMenuItem(
-        title: L10n.tr("Show Artist"),
-        action: #selector(menuOpenRow(_:)),
-        keyEquivalent: ""
-      )
-      openItem.target = self
-      openItem.tag = row
-      menu.addItem(openItem)
-      let playItem = NSMenuItem(
-        title: L10n.tr("Play"),
-        action: #selector(menuPlayRow(_:)),
-        keyEquivalent: ""
-      )
-      playItem.target = self
-      playItem.tag = row
-      menu.addItem(playItem)
+      LibraryMenu.addAction(L10n.tr("Show Artist"), to: menu) {
+        guard !artist.managedObject.isDeleted else { return }
+        MainViewController.current?.openArtist(artist)
+      }
+      LibraryMenu.addAction(L10n.tr("Play"), to: menu) {
+        guard !artist.managedObject.isDeleted else { return }
+        LibraryPlayback.play(artist: artist)
+      }
       return menu
-    case .album:
+    case let .album(album):
+      return LibraryMenu.album(album)
+    case let .song(song):
+      return LibraryMenu.track(song) {
+        FmusicKit.shared.player.play(context: PlayContext(name: L10n.tr("Songs"), playables: [song]))
+      }
+    case let .playlist(playlist):
       let menu = NSMenu()
-      let openItem = NSMenuItem(
-        title: L10n.tr("Show Album"),
-        action: #selector(menuOpenRow(_:)),
-        keyEquivalent: ""
-      )
-      openItem.target = self
-      openItem.tag = row
-      menu.addItem(openItem)
-      let playItem = NSMenuItem(
-        title: L10n.tr("Play"),
-        action: #selector(menuPlayRow(_:)),
-        keyEquivalent: ""
-      )
-      playItem.target = self
-      playItem.tag = row
-      menu.addItem(playItem)
-      return menu
-    case .song:
-      let menu = NSMenu()
-      let playItem = NSMenuItem(
-        title: L10n.tr("Play"),
-        action: #selector(menuPlayRow(_:)),
-        keyEquivalent: ""
-      )
-      playItem.target = self
-      playItem.tag = row
-      menu.addItem(playItem)
-      let queueItem = NSMenuItem(
-        title: L10n.tr("Add to Queue"),
-        action: #selector(menuQueueRow(_:)),
-        keyEquivalent: ""
-      )
-      queueItem.target = self
-      queueItem.tag = row
-      menu.addItem(queueItem)
+      LibraryMenu.addAction(L10n.tr("Show Playlist"), to: menu) {
+        guard !playlist.managedObject.isDeleted else { return }
+        MainViewController.current?.push(PlaylistDetailViewController(playlist: playlist), title: playlist.name)
+      }
+      LibraryMenu.addAction(L10n.tr("Play"), to: menu) {
+        guard !playlist.managedObject.isDeleted else { return }
+        LibraryPlayback.play(playlist: playlist)
+      }
       return menu
     }
-  }
-
-  @objc
-  private func menuOpenRow(_ sender: NSMenuItem) {
-    openRow(at: sender.tag)
-  }
-
-  @objc
-  private func menuPlayRow(_ sender: NSMenuItem) {
-    guard rows.indices.contains(sender.tag) else { return }
-    switch rows[sender.tag] {
-    case .artist(let artist):
-      LibraryPlayback.play(artist: artist)
-    case .album(let album):
-      LibraryPlayback.play(album: album)
-    case .song(let song):
-      player.play(context: PlayContext(name: L10n.tr("Songs"), playables: [song]))
-    default:
-      break
-    }
-  }
-
-  @objc
-  private func menuQueueRow(_ sender: NSMenuItem) {
-    guard rows.indices.contains(sender.tag), case .song(let song) = rows[sender.tag] else {
-      return
-    }
-    player.insertUserQueue(playables: [song])
   }
 
   // MARK: - Table
@@ -588,13 +544,13 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
       )
     case let .artist(artist):
       return makeRowView(
-        artwork: artworkImage(for: artist as AbstractLibraryEntity),
+        artwork: artist,
         title: artist.name,
         subtitle: L10n.tr("Artist")
       )
     case let .album(album):
       return makeRowView(
-        artwork: artworkImage(for: album as AbstractLibraryEntity),
+        artwork: album,
         title: album.name,
         subtitle: album.artist?.name ?? L10n.tr("Album")
       )
@@ -606,11 +562,11 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
         symbol: "music.note.list"
       )
     case let .song(song):
-      let subtitle = [song.artist?.name, song.album?.name]
+      let subtitle = [song.artistDisplay, song.album?.name]
         .compactMap { $0 }
         .joined(separator: " · ")
       return makeRowView(
-        artwork: artworkImage(for: song),
+        artwork: song,
         title: song.title,
         subtitle: subtitle,
         duration: song.duration
@@ -618,54 +574,42 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
     }
   }
 
-  private func artworkImage(for playable: AbstractPlayable) -> NSImage? {
-    let setting = storage.settings.accounts.activeSetting.read
-    return ArtworkImageLoader.image(
-      for: playable,
-      themePreference: setting.themePreference,
-      artworkDisplayPreference: setting.artworkDisplayPreference
-    )
-  }
-
-  private func artworkImage(for entity: AbstractLibraryEntity) -> NSImage {
-    LMLibraryArtwork.image(
-      for: entity,
-      setting: storage.settings.accounts.activeSetting.read
-    )
-  }
-
   private func makeRowView(
-    artwork: NSImage?,
+    artwork: AbstractLibraryEntity?,
     title: String,
     subtitle: String,
     symbol: String? = nil,
     duration: Int? = nil
   )
     -> NSView {
-    let container = NSView()
+    let id = NSUserInterfaceItemIdentifier(duration == nil ? "libraryResult" : "librarySongResult")
+    let cell = tableView.makeView(withIdentifier: id, owner: self) as? SearchResultCell
+      ?? SearchResultCell(showsDuration: duration != nil)
+    cell.identifier = id
+    cell.configure(artwork: artwork, title: title, subtitle: subtitle, symbol: symbol, duration: duration)
+    return cell
+  }
+}
 
-    let artworkView = NSImageView()
+@MainActor
+private final class SearchResultCell: NSTableCellView {
+  private let artworkView = LibraryCoverView()
+  private let titleLabel = NSTextField(labelWithString: "")
+  private let subtitleLabel = NSTextField(labelWithString: "")
+  private let durationLabel = NSTextField(labelWithString: "")
+
+  init(showsDuration: Bool) {
+    super.init(frame: .zero)
+    let container = self
     artworkView.imageScaling = .scaleProportionallyUpOrDown
     artworkView.wantsLayer = true
     artworkView.layer?.cornerRadius = 5
     artworkView.layer?.masksToBounds = true
     artworkView.translatesAutoresizingMaskIntoConstraints = false
-    if let artwork {
-      artworkView.image = artwork
-    } else if let symbol {
-      artworkView.image = NSImage(
-        systemSymbolName: symbol,
-        accessibilityDescription: nil
-      )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular))
-      artworkView.contentTintColor = MacTheme.secondaryTextColor
-    }
-
-    let titleLabel = NSTextField(labelWithString: title)
     titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
     titleLabel.lineBreakMode = .byTruncatingTail
     titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-    let subtitleLabel = NSTextField(labelWithString: subtitle)
     subtitleLabel.font = .systemFont(ofSize: 11)
     subtitleLabel.textColor = MacTheme.secondaryTextColor
     subtitleLabel.lineBreakMode = .byTruncatingTail
@@ -690,14 +634,11 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
       titleLabel.topAnchor.constraint(equalTo: artworkView.topAnchor, constant: 2),
 
       subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-      subtitleLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
+      subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -20),
       subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
     ])
 
-    if let duration {
-      let durationLabel = NSTextField(
-        labelWithString: ClockTime(timeInSeconds: duration).asShortString()
-      )
+    if showsDuration {
       durationLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
       durationLabel.textColor = MacTheme.secondaryTextColor
       durationLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -707,6 +648,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
           equalTo: container.trailingAnchor,
           constant: -20
         ),
+        subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: durationLabel.leadingAnchor, constant: -12),
         durationLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
         titleLabel.trailingAnchor.constraint(
           lessThanOrEqualTo: durationLabel.leadingAnchor,
@@ -714,30 +656,41 @@ final class SearchViewController: NSViewController, NSTableViewDataSource,
         ),
       ])
     }
+  }
 
-    return container
+  required init?(coder: NSCoder) { nil }
+
+  func configure(artwork: AbstractLibraryEntity?, title: String, subtitle: String, symbol: String?, duration: Int?) {
+    titleLabel.stringValue = title
+    subtitleLabel.stringValue = subtitle
+    durationLabel.stringValue = duration.map { ClockTime(timeInSeconds: $0).asShortString() } ?? ""
+    artworkView.contentTintColor = nil
+    if let artwork {
+      artworkView.display(artwork)
+    } else if let symbol {
+      artworkView.resetCover()
+      artworkView.image = NSImage(
+        systemSymbolName: symbol,
+        accessibilityDescription: nil
+      )?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 16, weight: .regular))
+      artworkView.contentTintColor = MacTheme.secondaryTextColor
+    }
   }
 }
 
 // MARK: - ContentSearchable
 
 extension SearchViewController: ContentSearchable {
+  var contentSearchText: String { query }
+
   var contentSearchPlaceholder: String? {
     L10n.tr("Search Library")
   }
 
   func contentSearchDidChange(text: String) {
-    query = text
-    // Debounce the four library queries so typing stays responsive.
-    pendingSearch?.cancel()
-    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-      reloadResults()
-      return
-    }
-    let work = DispatchWorkItem { [weak self] in
-      self?.reloadResults()
-    }
-    pendingSearch = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed != query else { return }
+    query = trimmed
+    scheduleSearch()
   }
 }

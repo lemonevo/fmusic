@@ -285,17 +285,19 @@ final class AlbumDetailViewController: NSViewController, ContentSearchable,
   @objc
   private func playShuffled() {
     guard !playables.isEmpty else { return }
-    var shuffled = playables
-    shuffled.shuffle()
-    FmusicKit.shared.player.play(
-      context: PlayContext(containable: album, index: 0, playables: shuffled)
+    FmusicKit.shared.player.playShuffled(
+      context: PlayContext(containable: album, index: 0, playables: playables)
     )
   }
 
   @objc
   private func playRow() {
     let row = tableView.clickedRow >= 0 ? tableView.clickedRow : tableView.selectedRow
-    guard row >= 0, row < filteredPlayables.count else { return }
+    play(row: row)
+  }
+
+  private func play(row: Int) {
+    guard filteredPlayables.indices.contains(row) else { return }
     FmusicKit.shared.player.play(
       context: PlayContext(
         containable: album,
@@ -306,25 +308,12 @@ final class AlbumDetailViewController: NSViewController, ContentSearchable,
   }
 
   private func makeMenu(for row: Int) -> NSMenu? {
-    guard row >= 0, row < filteredPlayables.count else { return nil }
-    let menu = NSMenu()
-    let play = NSMenuItem(
-      title: L10n.tr("Play"),
-      action: #selector(menuPlayRow(_:)),
-      keyEquivalent: ""
-    )
-    play.target = self
-    play.tag = row
-    menu.addItem(play)
-    let queue = NSMenuItem(
-      title: L10n.tr("Add to Queue"),
-      action: #selector(menuQueueRow(_:)),
-      keyEquivalent: ""
-    )
-    queue.target = self
-    queue.tag = row
-    menu.addItem(queue)
-    return menu
+    guard filteredPlayables.indices.contains(row) else { return nil }
+    let playable = filteredPlayables[row]
+    return LibraryMenu.track(playable) { [weak self] in
+      guard let self, let index = filteredPlayables.firstIndex(of: playable) else { return }
+      play(row: index)
+    }
   }
 
   @objc
@@ -335,26 +324,6 @@ final class AlbumDetailViewController: NSViewController, ContentSearchable,
       at: NSPoint(x: sender.bounds.midX, y: sender.bounds.minY - 4),
       in: sender
     )
-  }
-
-  @objc
-  private func menuPlayRow(_ sender: NSMenuItem) {
-    let row = sender.tag
-    guard row >= 0, row < filteredPlayables.count else { return }
-    FmusicKit.shared.player.play(
-      context: PlayContext(
-        containable: album,
-        index: row,
-        playables: filteredPlayables
-      )
-    )
-  }
-
-  @objc
-  private func menuQueueRow(_ sender: NSMenuItem) {
-    let row = sender.tag
-    guard row >= 0, row < filteredPlayables.count else { return }
-    FmusicKit.shared.player.insertUserQueue(playables: [filteredPlayables[row]])
   }
 
   // MARK: - NSTableViewDataSource / Delegate

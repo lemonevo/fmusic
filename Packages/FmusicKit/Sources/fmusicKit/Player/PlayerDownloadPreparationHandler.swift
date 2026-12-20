@@ -52,7 +52,7 @@ public class PlayerDownloadPreparationHandler {
     if userQueueRangeEnd > 0 {
       for i in 0 ... userQueueRangeEnd - 1 {
         let playable = queueHandler.getUserQueueItem(at: i)!
-        if !playable.isCached, !playable.isRadio, let accountInfo = playable.account?.info {
+        if !playable.usesWebDAVPlayback, !playable.isCached, !playable.isRadio, let accountInfo = playable.account?.info {
           getPlayableDownloaderCB(accountInfo).download(object: playable)
         }
       }
@@ -64,7 +64,7 @@ public class PlayerDownloadPreparationHandler {
     if nextQueueRangeEnd > 0 {
       for i in 0 ... nextQueueRangeEnd - 1 {
         let playable = queueHandler.getNextQueueItem(at: i)!
-        if !playable.isCached, !playable.isRadio, let accountInfo = playable.account?.info {
+        if !playable.usesWebDAVPlayback, !playable.isCached, !playable.isRadio, let accountInfo = playable.account?.info {
           getPlayableDownloaderCB(accountInfo).download(object: playable)
         }
       }

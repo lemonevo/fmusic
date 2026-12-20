@@ -69,6 +69,7 @@ final class PlaylistListViewController: NSViewController, NSTableViewDataSource,
     root.addSubview(countLabel)
     root.addSubview(scrollView)
     root.addSubview(emptyLabel)
+    FavoriteSongsViewController.installPicker(on: root, beside: titleLabel)
 
     NSLayoutConstraint.activate([
       titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
@@ -159,6 +160,16 @@ final class PlaylistListViewController: NSViewController, NSTableViewDataSource,
     let menu = NSMenu()
     let playlist = playlists[row]
     let hasSongs = playlist.songCount > 0
+    if hasSongs, let account = playlist.account,
+       FmusicKit.shared.storage.settings.accounts.getSetting(account.info).read.loginCredentials?.backendApi == .webdav {
+      LibraryMenu.addAction("下载整个歌单", to: menu) {
+        let library = FmusicKit.shared.storage.main.library
+        let songs = library.getPlaylistItems(playlist: playlist).compactMap {
+          PlaylistItem(library: library, managedObject: $0).playable.asSong
+        }
+        OfflineDownloads.shared.enqueue(songs)
+      }
+    }
 
     let playItem = NSMenuItem(
       title: L10n.tr("Play"),

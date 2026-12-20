@@ -49,5 +49,13 @@ let package = Package(
       ],
       swiftSettings: swift6Settings
     ),
+    .testTarget(
+      name: "FmusicKitTests",
+      dependencies: [
+        "fmusicKit",
+        .product(name: "AudioStreaming", package: "AudioStreaming"),
+      ],
+      swiftSettings: swift6Settings
+    ),
   ]
 )

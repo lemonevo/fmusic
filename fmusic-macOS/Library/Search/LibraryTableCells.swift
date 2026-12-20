@@ -22,6 +22,60 @@
 import AppKit
 import fmusicKit
 
+/// Reusable rows must not display the previous item's artwork during a cache miss.
+@MainActor
+final class LibraryCoverView: NSImageView {
+  private var request: Task<Void, Never>?
+  deinit { request?.cancel() }
+  var onCoverChange: ((NSImage) -> Void)?
+  var fadesCover = false
+
+  private func present(_ cover: NSImage, animated: Bool = true) {
+    guard cover !== image else { return }
+    if fadesCover, animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let fade = CATransition()
+      fade.type = .fade
+      fade.duration = 0.18
+      layer?.add(fade, forKey: "artworkCrossfade")
+    }
+    image = cover
+    onCoverChange?(cover)
+  }
+
+  func resetCover() {
+    request?.cancel()
+    request = nil
+    image = nil
+  }
+
+  func display(
+    _ entity: AbstractLibraryEntity?,
+    setting: AccountSetting = FmusicKit.shared.storage.settings.accounts.activeSetting.read,
+    maxPixelSize: Int = 160
+  ) {
+    request?.cancel()
+    request = nil
+    let path = entity?.imagePath(setting: setting.artworkDisplayPreference)
+    if let path, let cached = ArtworkImageLoader.cachedImage(atPath: path, maxPixelSize: maxPixelSize) {
+      present(cached)
+      return
+    }
+    let preview = maxPixelSize > 160 ? path.flatMap {
+      ArtworkImageLoader.cachedImage(atPath: $0, maxPixelSize: 160)
+    } : nil
+    present(preview ?? ArtworkImageLoader.generatedImage(
+      theme: setting.themePreference, artworkType: entity?.getDefaultArtworkType() ?? .song
+    ), animated: false)
+    guard let path else { return }
+    request = Task { [weak self] in
+      guard !Task.isCancelled, self != nil,
+            let loaded = await ArtworkImageLoader.imageAsync(atPath: path, maxPixelSize: maxPixelSize),
+            !Task.isCancelled else { return }
+      self?.present(loaded)
+    }
+  }
+}
+
 // MARK: - LMLibraryArtwork
 
 /// Artwork lookups shared by the library pages. Keeps the theme/artwork display
@@ -149,7 +203,7 @@ final class LMArtworkCellView: NSTableCellView {
 /// Apple Music style two-line row (artwork, title, subtitle, trailing text).
 @MainActor
 final class LMPlayableRowCellView: NSTableCellView {
-  private let artworkView = NSImageView()
+  private let artworkView = LibraryCoverView()
   private let titleLabel = NSTextField(labelWithString: "")
   private let subtitleLabel = NSTextField(labelWithString: "")
   private let trailingLabel = NSTextField(labelWithString: "")
@@ -224,7 +278,8 @@ final class LMPlayableRowCellView: NSTableCellView {
     subtitle: String?,
     trailing: String?,
     artworkSize: CGFloat = 32,
-    showsArtwork: Bool = true
+    showsArtwork: Bool = true,
+    playable: AbstractPlayable? = nil
   ) {
     artworkView.isHidden = !showsArtwork
     if showsArtwork {
@@ -236,7 +291,12 @@ final class LMPlayableRowCellView: NSTableCellView {
       artworkHeightConstraint.constant = 0
       titleLeadingConstraint.constant = 2
     }
-    artworkView.image = image
+    if let playable {
+      artworkView.display(playable)
+    } else {
+      artworkView.resetCover()
+      artworkView.image = image
+    }
     titleLabel.stringValue = title
     subtitleLabel.stringValue = subtitle ?? ""
     subtitleLabel.isHidden = (subtitle?.isEmpty ?? true)

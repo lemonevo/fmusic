@@ -36,6 +36,7 @@ extension DownloadManager: URLSessionDelegate, URLSessionDownloadDelegate {
       }
       task = urlSession.downloadTask(with: request)
     }
+    task.priority = URLSessionTask.lowPriority
     tasks[task] = downloadTaskInfo
     task.resume()
   }

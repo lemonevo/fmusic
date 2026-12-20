@@ -282,10 +282,8 @@ final class ArtistDetailViewController: NSViewController, ContentSearchable,
   @objc
   private func playShuffled() {
     guard !songs.isEmpty else { return }
-    var shuffled = songs
-    shuffled.shuffle()
-    FmusicKit.shared.player.play(
-      context: PlayContext(containable: artist, index: 0, playables: shuffled)
+    FmusicKit.shared.player.playShuffled(
+      context: PlayContext(containable: artist, index: 0, playables: songs)
     )
   }
 
@@ -304,45 +302,18 @@ final class ArtistDetailViewController: NSViewController, ContentSearchable,
   }
 
   private func makeMenu(for row: Int) -> NSMenu? {
-    guard row >= 0, row < rows.count else { return nil }
-    let menu = NSMenu()
+    guard rows.indices.contains(row) else { return nil }
     switch rows[row] {
-    case .album:
-      let open = NSMenuItem(
-        title: L10n.tr("Show Album"),
-        action: #selector(menuOpenAlbum(_:)),
-        keyEquivalent: ""
-      )
-      open.target = self
-      open.tag = row
-      menu.addItem(open)
-      let play = NSMenuItem(
-        title: L10n.tr("Play"),
-        action: #selector(menuPlayAlbum(_:)),
-        keyEquivalent: ""
-      )
-      play.target = self
-      play.tag = row
-      menu.addItem(play)
-    case .song:
-      let play = NSMenuItem(
-        title: L10n.tr("Play"),
-        action: #selector(menuPlaySong(_:)),
-        keyEquivalent: ""
-      )
-      play.target = self
-      play.tag = row
-      menu.addItem(play)
-      let queue = NSMenuItem(
-        title: L10n.tr("Add to Queue"),
-        action: #selector(menuQueueSong(_:)),
-        keyEquivalent: ""
-      )
-      queue.target = self
-      queue.tag = row
-      menu.addItem(queue)
+    case let .album(album):
+      return LibraryMenu.album(album)
+    case let .song(song, _):
+      return LibraryMenu.track(song) { [weak self] in
+        guard let self else { return }
+        FmusicKit.shared.player.play(
+          context: PlayContext(containable: artist, index: 0, playables: [song])
+        )
+      }
     }
-    return menu
   }
 
   @objc
@@ -353,34 +324,6 @@ final class ArtistDetailViewController: NSViewController, ContentSearchable,
       at: NSPoint(x: sender.bounds.midX, y: sender.bounds.minY - 4),
       in: sender
     )
-  }
-
-  @objc
-  private func menuOpenAlbum(_ sender: NSMenuItem) {
-    guard sender.tag < rows.count, case let .album(album) = rows[sender.tag] else { return }
-    MainViewController.current?.openAlbum(album)
-  }
-
-  @objc
-  private func menuPlayAlbum(_ sender: NSMenuItem) {
-    guard sender.tag < rows.count, case let .album(album) = rows[sender.tag] else { return }
-    LibraryPlayback.play(album: album)
-  }
-
-  @objc
-  private func menuPlaySong(_ sender: NSMenuItem) {
-    guard sender.tag < rows.count,
-          case let .song(song, _) = rows[sender.tag] else { return }
-    FmusicKit.shared.player.play(
-      context: PlayContext(containable: artist, index: 0, playables: [song])
-    )
-  }
-
-  @objc
-  private func menuQueueSong(_ sender: NSMenuItem) {
-    guard sender.tag < rows.count,
-          case let .song(song, _) = rows[sender.tag] else { return }
-    FmusicKit.shared.player.insertUserQueue(playables: [song])
   }
 
   // MARK: - NSTableViewDataSource / Delegate

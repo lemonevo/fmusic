@@ -41,6 +41,10 @@ public class Artist: AbstractLibraryEntity {
   }
 
   public var songs: [AbstractPlayable] {
+    if let credits = managedObject.creditedSongs, !credits.isEmpty {
+      return credits.sorted { $0.id < $1.id }
+        .map { Song(managedObject: $0) }.sortByAlbum()
+    }
     guard let songsSet = managedObject.songs,
           let songsMO = songsSet.array as? [SongMO] else { return [Song]() }
     var returnSongs = [Song]()
@@ -90,6 +94,10 @@ public class Artist: AbstractLibraryEntity {
   public var albumCount: Int { Int(managedObject.albumCount) }
 
   public var albums: [Album] {
+    if let credits = managedObject.creditedSongs, !credits.isEmpty {
+      return Set(credits.compactMap(\.album)).sorted { $0.id < $1.id }
+        .map { Album(managedObject: $0) }
+    }
     guard let albumsSet = managedObject.albums,
           let albumsMO = albumsSet.array as? [AlbumMO] else { return [Album]() }
     var returnAlbums = [Album]()

@@ -44,7 +44,8 @@ public final class AlbumMO: AbstractLibraryEntityMO {
 
   static func getFetchPredicateForAlbumsWhoseSongsHave(artist: Artist) -> NSPredicate {
     NSPredicate(
-      format: "SUBQUERY(songs, $song, $song.artist == %@) .@count > 0",
+      format: "SUBQUERY(songs, $song, $song.artist == %@ OR ANY $song.performers == %@).@count > 0",
+      artist.managedObject.objectID,
       artist.managedObject.objectID
     )
   }

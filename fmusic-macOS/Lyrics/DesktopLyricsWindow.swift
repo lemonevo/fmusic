@@ -77,29 +77,12 @@ struct DesktopLyricsLineRender {
   let brightImage: CGImage?
   let syllables: [LyricsSyllableTiming]
   let maskRects: [[CGRect]]
-  let syllableRenders: [DesktopLyricsSyllableRender]
+  let syllableRenders: [LyricsGlyphRender]
   /// Syllable indices grouped by spoken word. LRC only carries line
   /// timestamps, so per-character cues would make every letter pulse on its
   /// own; the word group lets neighbours share one envelope and travel as a
   /// wave, matching LyricsX's WordCue rendering.
   let motionGroups: [[Int]]
-}
-
-/// One syllable's glyphs, rasterized on their own so the sung word can float
-/// independently. The image is padded for the text shadow; `rect` is the
-/// unpadded glyph box in the line's bottom-left coordinate space.
-struct DesktopLyricsSyllableRender {
-  let index: Int
-  let duration: TimeInterval
-  let rect: CGRect
-  let imageSize: CGSize
-  let dimImage: CGImage
-  let brightImage: CGImage
-  /// Unmasked white silhouette used only as the halo emitter, so the glow
-  /// surrounds the whole glyph instead of only the part the wipe revealed.
-  let glowImage: CGImage
-  let glyphWidth: CGFloat
-  let pad: CGFloat
 }
 
 struct DesktopLyricsNextRender {
@@ -112,50 +95,6 @@ struct DesktopLyricsHeaderRender {
   let text: String
   let image: CGImage
   let height: CGFloat
-}
-
-// MARK: - Emphasis envelope
-
-/// Long held notes swell and glow the way LyricsX emphasizes a sustained word.
-/// The envelope only affects presentation; the karaoke reveal keeps its own timing.
-enum DesktopLyricsEmphasis {
-  static func value(progress: CGFloat, duration: TimeInterval) -> CGFloat {
-    guard duration > 0.45, progress > 0, progress < 1 else { return 0 }
-    let sustained = smooth((duration - 0.45) / 0.95)
-    let swell = smoother(progress / 0.28) * (1 - smoother((progress - 0.80) / 0.20))
-    return sustained * swell
-  }
-
-  static func smooth(_ value: CGFloat) -> CGFloat {
-    let t = min(1, max(0, value))
-    return t * t * (3 - 2 * t)
-  }
-
-  // Zero velocity at both ends, so short notes never kick.
-  static func smoother(_ value: CGFloat) -> CGFloat {
-    let t = min(1, max(0, value))
-    return t * t * t * (t * (t * 6 - 15) + 10)
-  }
-}
-
-extension DesktopLyricsEmphasis {
-  /// LyricsX Next's per-word envelope: a 1.5% grow-in, a small sine bob while
-  /// the syllable is being sung, and a stronger lift on sustained notes. Only
-  /// scale/lift are returned; the karaoke reveal keeps its own timing.
-  static func wave(
-    progress: CGFloat,
-    duration: TimeInterval,
-    lineHeight: CGFloat
-  )
-    -> (scale: CGFloat, lift: CGFloat) {
-    let p = min(1, max(0, progress))
-    let grow = 0.985 + 0.015 * smoother(p / 0.22)
-    let bob = pow(sin(Double.pi * p), 2) * 0.012
-    let emphasis = value(progress: p, duration: duration)
-    let scale = grow + CGFloat(bob) + 0.055 * emphasis
-    let lift = (0.035 * emphasis + CGFloat(bob) * 0.5) * lineHeight
-    return (scale, lift)
-  }
 }
 
 // MARK: - Ink
@@ -342,15 +281,20 @@ enum DesktopLyricsRenderer {
   /// lift without moving the rest of the line. Rendering from the substring
   /// (rather than cropping the line image) keeps the text shadow intact and
   /// never pulls in a neighbor's glyphs.
-  private static func makeSyllableRenders(
+  static func makeSyllableRenders(
     text: String,
     syllables: [LyricsSyllableTiming],
     maskRects: [[CGRect]],
     font: NSFont,
-    scale: CGFloat
+    scale: CGFloat,
+    dim: NSColor = DesktopLyricsInk.unsung,
+    bright: NSColor = DesktopLyricsInk.sung,
+    dark: Bool = true,
+    kern: CGFloat = -0.4
   )
-    -> [DesktopLyricsSyllableRender] {
-    guard !syllables.isEmpty, syllables.count <= 64 else { return [] }
+    -> [LyricsGlyphRender] {
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+          !syllables.isEmpty, syllables.count <= 64, !maskRects.contains(where: { $0.count > 1 }) else { return [] }
     let nsText = text as NSString
     let pad: CGFloat = 13
     let paragraph = NSMutableParagraphStyle()
@@ -358,11 +302,16 @@ enum DesktopLyricsRenderer {
     paragraph.lineBreakMode = .byClipping
     let shadow = NSShadow()
     shadow.shadowColor = NSColor.black.withAlphaComponent(
-      DesktopLyricsInk.tightShadowAlpha
+      dark ? DesktopLyricsInk.tightShadowAlpha : 0
     )
     shadow.shadowBlurRadius = DesktopLyricsInk.tightShadowBlur
     shadow.shadowOffset = .zero
-    var result = [DesktopLyricsSyllableRender]()
+    // Bake a narrow halo into transparent glyph pixels, never a layer-wide shadow.
+    let halo = NSShadow()
+    halo.shadowOffset = .zero
+    halo.shadowBlurRadius = min(2, font.pointSize * 0.055)
+    halo.shadowColor = NSColor.white.withAlphaComponent(0.45)
+    var result = [LyricsGlyphRender]()
     result.reserveCapacity(syllables.count)
     for (index, syllable) in syllables.enumerated() {
       guard index < maskRects.count,
@@ -379,7 +328,7 @@ enum DesktopLyricsRenderer {
         attributes: [
           .font: font,
           .paragraphStyle: paragraph,
-          .kern: -0.4,
+          .kern: kern,
           .shadow: shadow,
         ]
       )
@@ -401,7 +350,7 @@ enum DesktopLyricsRenderer {
         size: imageSize,
         scale: scale,
         origin: origin,
-        foregroundColor: DesktopLyricsInk.unsung,
+        foregroundColor: dim,
         shadow: shadow
       ),
         let brightImage = rasterize(
@@ -409,7 +358,7 @@ enum DesktopLyricsRenderer {
           size: imageSize,
           scale: scale,
           origin: origin,
-          foregroundColor: DesktopLyricsInk.sung,
+          foregroundColor: bright,
           shadow: shadow
         ),
         let glowImage = rasterize(
@@ -418,10 +367,10 @@ enum DesktopLyricsRenderer {
           scale: scale,
           origin: origin,
           foregroundColor: .white,
-          shadow: nil
+          shadow: halo
         )
-      else { continue }
-      result.append(DesktopLyricsSyllableRender(
+      else { return [] }
+      result.append(LyricsGlyphRender(
         index: index,
         duration: max(syllable.end - syllable.start, 0),
         rect: rect,
@@ -600,7 +549,7 @@ enum DesktopLyricsRenderer {
 
   /// TextKit reports rectangles from the top of the text block; CALayer uses a
   /// bottom-left origin, so every syllable rectangle is flipped here once.
-  private static func maskRects(
+  static func maskRects(
     for layout: LyricsTextLayout,
     syllables: [LyricsSyllableTiming],
     height: CGFloat
@@ -622,7 +571,7 @@ enum DesktopLyricsRenderer {
   /// the wave envelope is shared across a word instead of restarting on
   /// every letter. Word-synced (YRC) lines already have their own cue per
   /// syllable, so they are left alone.
-  private static func motionGroups(
+  static func motionGroups(
     text: String,
     syllables: [LyricsSyllableTiming]
   )
@@ -753,74 +702,14 @@ final class DesktopLyricsWindowController: NSObject {
 
   /// One complete primary-line layer stack. Two alternate so a departing line
   /// keeps its live masks and glow while the incoming line is built.
-  private final class PrimarySurface {
+  @MainActor private final class PrimarySurface {
     let container = CALayer()
     let base = CALayer()
     let sung = CALayer()
     let syllableMask = LyricsSyllableMaskLayer()
-    let syllableContainer = CALayer()
-    var syllableBundles: [SyllableLayerBundle] = []
-    var motionGroupRuntimes: [MotionGroupRuntime] = []
+    let wave = LyricsWordWave()
     var line: DesktopLyricsLineRender?
     var lastProgress: [CGFloat] = []
-  }
-
-  private final class SyllableLayerBundle {
-    let container: CALayer
-    let glow: CALayer
-    let bright: CALayer
-    let mask: CAGradientLayer
-    let glyphWidth: CGFloat
-    let imageWidth: CGFloat
-    let pad: CGFloat
-    let syllableIndex: Int
-    let groupRuntimeIndex: Int
-    let groupPhase: CGFloat
-    let groupDuration: TimeInterval
-    // Last presentation state, so ticks where nothing moves skip Core
-    // Animation entirely instead of re-setting identical values at 60 Hz.
-    var lastScale: CGFloat?
-    var lastLift: CGFloat?
-    var maskIsFull = false
-
-    init(
-      container: CALayer,
-      glow: CALayer,
-      bright: CALayer,
-      mask: CAGradientLayer,
-      glyphWidth: CGFloat,
-      imageWidth: CGFloat,
-      pad: CGFloat,
-      syllableIndex: Int,
-      groupRuntimeIndex: Int,
-      groupPhase: CGFloat,
-      groupDuration: TimeInterval
-    ) {
-      self.container = container
-      self.glow = glow
-      self.bright = bright
-      self.mask = mask
-      self.glyphWidth = glyphWidth
-      self.imageWidth = imageWidth
-      self.pad = pad
-      self.syllableIndex = syllableIndex
-      self.groupRuntimeIndex = groupRuntimeIndex
-      self.groupPhase = groupPhase
-      self.groupDuration = groupDuration
-    }
-  }
-
-  /// One spoken word: its syllables are averaged into a single envelope, and
-  /// each member bundle reuses that average instead of recomputing it.
-  private final class MotionGroupRuntime {
-    let syllableIndices: [Int]
-    let duration: TimeInterval
-    var bundleIndices: [Int] = []
-
-    init(syllableIndices: [Int], duration: TimeInterval) {
-      self.syllableIndices = syllableIndices
-      self.duration = duration
-    }
   }
 
   private let surfaceA = PrimarySurface()
@@ -1176,9 +1065,7 @@ final class DesktopLyricsWindowController: NSObject {
     surface.sung.isHidden = true
     CATransaction.commit()
     surface.syllableMask.reset()
-    surface.syllableContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
-    surface.syllableBundles.removeAll(keepingCapacity: true)
-    surface.motionGroupRuntimes.removeAll(keepingCapacity: true)
+    surface.wave.clear()
     surface.line = nil
     surface.lastProgress = []
   }
@@ -1225,7 +1112,7 @@ final class DesktopLyricsWindowController: NSObject {
     guard let line else {
       surface.container.isHidden = true
       surface.syllableMask.reset()
-      clearSyllableLayers(in: surface)
+      surface.wave.clear()
       return
     }
     surface.container.isHidden = false
@@ -1239,7 +1126,7 @@ final class DesktopLyricsWindowController: NSObject {
       surface.base.isHidden = false
       surface.sung.contents = brightImage
       surface.sung.isHidden = line.syllables.isEmpty
-      clearSyllableLayers(in: surface)
+      surface.wave.clear()
       surface.syllableMask.update(rects: line.maskRects)
       surface.syllableMask.reset()
     } else {
@@ -1248,132 +1135,9 @@ final class DesktopLyricsWindowController: NSObject {
       surface.sung.isHidden = true
       surface.sung.contents = nil
       surface.syllableMask.reset()
-      installSyllableLayers(line, into: surface)
+      surface.wave.layer.frame = surface.container.bounds
+      surface.wave.install(line.syllableRenders, syllables: line.syllables, groups: line.motionGroups, scale: screenScale)
     }
-  }
-
-  private func clearSyllableLayers(in surface: PrimarySurface) {
-    surface.syllableBundles.removeAll(keepingCapacity: true)
-    surface.motionGroupRuntimes.removeAll(keepingCapacity: true)
-    surface.syllableContainer.sublayers?.forEach { $0.removeFromSuperlayer() }
-  }
-
-  private func installSyllableLayers(
-    _ line: DesktopLyricsLineRender,
-    into surface: PrimarySurface
-  ) {
-    clearSyllableLayers(in: surface)
-    surface.syllableContainer.frame = surface.container.bounds
-    var groupIndexBySyllable = [Int: Int]()
-    var runtimes = [MotionGroupRuntime]()
-    for group in line.motionGroups {
-      let valid = group.filter { $0 >= 0 && $0 < line.syllables.count }
-      guard let first = valid.first, let last = valid.last else { continue }
-      let duration = max(line.syllables[last].end - line.syllables[first].start, 0)
-      for index in valid {
-        groupIndexBySyllable[index] = runtimes.count
-      }
-      runtimes.append(MotionGroupRuntime(
-        syllableIndices: valid,
-        duration: duration
-      ))
-    }
-    for render in line.syllableRenders {
-      let runtimeIndex: Int
-      if let existing = groupIndexBySyllable[render.index] {
-        runtimeIndex = existing
-      } else {
-        runtimes.append(MotionGroupRuntime(
-          syllableIndices: [render.index],
-          duration: render.duration
-        ))
-        runtimeIndex = runtimes.count - 1
-        groupIndexBySyllable[render.index] = runtimeIndex
-      }
-      let runtime = runtimes[runtimeIndex]
-      let position = runtime.syllableIndices.firstIndex(of: render.index) ?? 0
-      let container = CALayer()
-      container.frame = render.rect
-      container.anchorPoint = CGPoint(x: 0.5, y: 0)
-      container.position = CGPoint(x: render.rect.midX, y: render.rect.minY)
-      container.masksToBounds = false
-      // Broad drop shadow belongs to the whole glyph stack and is drawn
-      // behind the halo; putting it on the dim layer would grey out the
-      // white bloom that sits underneath.
-      container.shadowColor = NSColor.black.cgColor
-      container.shadowOpacity = DesktopLyricsInk.broadShadowAlpha
-      container.shadowRadius = DesktopLyricsInk.broadShadowBlur
-      container.shadowOffset = CGSize(width: 0, height: -1)
-
-      let bright = CALayer()
-      bright.frame = CGRect(
-        x: -render.pad,
-        y: -render.pad,
-        width: render.imageSize.width,
-        height: render.imageSize.height
-      )
-      // Halo emitter: full glyph silhouette, independent of the wipe mask.
-      // LyricsX blooms the whole slice even while its karaoke reveal is
-      // still partway through, which is why the glow can precede the white
-      // letter. Drawn behind the dim glyph so the unsung ink stays grey.
-      let glow = CALayer()
-      glow.frame = bright.frame
-      glow.contents = render.glowImage
-      glow.contentsGravity = .resize
-      glow.magnificationFilter = .linear
-      glow.contentsScale = screenScale
-      glow.shadowColor = NSColor.white.cgColor
-      glow.shadowOffset = .zero
-      glow.shadowRadius = min(14, max(6, line.size.height * 0.36))
-      glow.shadowOpacity = 1
-      glow.opacity = 0
-      glow.isHidden = true
-
-      // The dim glyph travels with the bright one. Without it the static
-      // whole-line dim image stays behind and the lifted white glyph reads
-      // as a double image instead of a clean highlight.
-      let dim = CALayer()
-      dim.frame = bright.frame
-      dim.contents = render.dimImage
-      dim.contentsGravity = .resize
-      dim.magnificationFilter = .linear
-      dim.contentsScale = screenScale
-
-      bright.contents = render.brightImage
-      bright.contentsGravity = .resize
-      bright.magnificationFilter = .linear
-      bright.contentsScale = screenScale
-      bright.isHidden = true
-
-      let mask = CAGradientLayer()
-      mask.frame = bright.bounds
-      mask.startPoint = CGPoint(x: 0, y: 0.5)
-      mask.endPoint = CGPoint(x: 1, y: 0.5)
-      mask.colors = [Self.whiteColor, Self.whiteColor]
-      mask.locations = [0, 1]
-      bright.mask = mask
-
-      container.addSublayer(glow)
-      container.addSublayer(dim)
-      container.addSublayer(bright)
-      surface.syllableContainer.addSublayer(container)
-      let bundle = SyllableLayerBundle(
-        container: container,
-        glow: glow,
-        bright: bright,
-        mask: mask,
-        glyphWidth: render.glyphWidth,
-        imageWidth: render.imageSize.width,
-        pad: render.pad,
-        syllableIndex: render.index,
-        groupRuntimeIndex: runtimeIndex,
-        groupPhase: CGFloat(position) / CGFloat(max(runtime.syllableIndices.count, 1)),
-        groupDuration: runtime.duration
-      )
-      runtimes[runtimeIndex].bundleIndices.append(surface.syllableBundles.count)
-      surface.syllableBundles.append(bundle)
-    }
-    surface.motionGroupRuntimes = runtimes
   }
 
   private func installNextImage(animated: Bool) {
@@ -2117,113 +1881,15 @@ final class DesktopLyricsWindowController: NSObject {
     guard !line.syllables.isEmpty else {
       surface.syllableMask.reset()
       surface.sung.isHidden = true
-      clearSyllableLayers(in: surface)
+      surface.wave.clear()
       return
     }
-    if surface.syllableBundles.isEmpty {
+    if surface.wave.isEmpty {
       surface.sung.isHidden = false
       surface.syllableMask.apply(progress: progress)
     } else {
       surface.sung.isHidden = true
-      applySyllableWave(progress, in: surface)
-    }
-  }
-
-  private func applySyllableWave(
-    _ progress: [CGFloat],
-    in surface: PrimarySurface
-  ) {
-    let lineHeight = surface.line?.size.height ?? 0
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for runtime in surface.motionGroupRuntimes {
-      // Share the word's envelope across its letters; the small phase delay
-      // makes adjacent clusters overlap instead of pulsing one at a time.
-      var sum: CGFloat = 0
-      var count = 0
-      for syllableIndex in runtime.syllableIndices where syllableIndex < progress.count {
-        sum += progress[syllableIndex]
-        count += 1
-      }
-      let groupProgress = count > 0 ? sum / CGFloat(count) : 0
-      for bundleIndex in runtime.bundleIndices {
-        applyWave(
-          to: &surface.syllableBundles[bundleIndex],
-          groupProgress: groupProgress,
-          progress: progress,
-          lineHeight: lineHeight
-        )
-      }
-    }
-    CATransaction.commit()
-  }
-
-  private func applyWave(
-    to bundle: inout SyllableLayerBundle,
-    groupProgress: CGFloat,
-    progress: [CGFloat],
-    lineHeight: CGFloat
-  ) {
-    let value = bundle.syllableIndex < progress.count
-      ? progress[bundle.syllableIndex] : 0
-    let delay = 0.22 * min(1, max(0, bundle.groupPhase))
-    let motionProgress = min(
-      1,
-      max(0, (groupProgress - delay) / max(0.001, 1 - delay))
-    )
-    let wave = DesktopLyricsEmphasis.wave(
-      progress: motionProgress,
-      duration: bundle.groupDuration,
-      lineHeight: lineHeight
-    )
-    if bundle.lastScale != wave.scale || bundle.lastLift != wave.lift {
-      bundle.lastScale = wave.scale
-      bundle.lastLift = wave.lift
-      bundle.container.transform = CATransform3DConcat(
-        CATransform3DMakeScale(wave.scale, wave.scale, 1),
-        CATransform3DMakeTranslation(0, wave.lift, 0)
-      )
-    }
-    let brightHidden = value <= 0.0001
-    if bundle.bright.isHidden != brightHidden {
-      bundle.bright.isHidden = brightHidden
-    }
-    // LyricsX multiplies the halo by the local reveal progress, so the
-    // glow enters with the glyph instead of pre-lighting unsung text.
-    let emphasis = DesktopLyricsEmphasis.value(
-      progress: motionProgress,
-      duration: bundle.groupDuration
-    ) * DesktopLyricsEmphasis.smoother(min(1, value * 1.4))
-    let bloom = Float(min(1, emphasis * 1.35))
-    if bundle.glow.opacity != bloom {
-      bundle.glow.opacity = bloom
-    }
-    let glowHidden = bloom <= 0.001
-    if bundle.glow.isHidden != glowHidden {
-      bundle.glow.isHidden = glowHidden
-    }
-    guard !brightHidden else { return }
-    if value >= 0.999 {
-      guard !bundle.maskIsFull else { return }
-      bundle.maskIsFull = true
-      bundle.mask.colors = [Self.whiteColor, Self.whiteColor]
-      bundle.mask.locations = [0, 1]
-    } else {
-      bundle.maskIsFull = false
-      let filled = max(0.5, bundle.glyphWidth * value)
-      // LyricsX feathers only the 3 pt at the reveal edge. A gradient that
-      // fades from the boundary to the image's right edge would light the
-      // whole character at once and read as "white letters appearing".
-      let feather: CGFloat = 3
-      let edge = bundle.pad + filled
-      let start = min(1, edge / bundle.imageWidth)
-      let end = min(1, (edge + feather) / bundle.imageWidth)
-      bundle.mask.colors = [
-        Self.whiteColor, Self.whiteColor, Self.clearColor, Self.clearColor,
-      ]
-      bundle.mask.locations = [
-        0, NSNumber(value: Float(start)), NSNumber(value: Float(end)), 1,
-      ]
+      surface.wave.apply(progress)
     }
   }
 
@@ -2536,7 +2202,7 @@ final class DesktopLyricsWindowController: NSObject {
       )
       currentSurface.base.frame = currentSurface.container.bounds
       currentSurface.sung.frame = currentSurface.container.bounds
-      currentSurface.syllableContainer.frame = currentSurface.container.bounds
+      currentSurface.wave.layer.frame = currentSurface.container.bounds
       currentSurface.syllableMask.setFrameWithoutAnimation(currentSurface.sung.bounds)
       cursor -= line.size.height
     }
@@ -2664,7 +2330,7 @@ final class DesktopLyricsWindowController: NSObject {
       surface.container.zPosition = 2
       surface.base.masksToBounds = false
       surface.sung.masksToBounds = false
-      surface.syllableContainer.masksToBounds = false
+      surface.wave.layer.masksToBounds = false
       for layer in [surface.base, surface.sung] {
         layer.contentsGravity = .resize
         layer.magnificationFilter = .linear
@@ -2676,7 +2342,7 @@ final class DesktopLyricsWindowController: NSObject {
       surface.base.shadowOffset = CGSize(width: 0, height: -1)
       surface.sung.mask = surface.syllableMask
       surface.container.addSublayer(surface.base)
-      surface.container.addSublayer(surface.syllableContainer)
+      surface.container.addSublayer(surface.wave.layer)
       surface.container.addSublayer(surface.sung)
       contentLayer.addSublayer(surface.container)
     }
@@ -2829,9 +2495,4 @@ final class DesktopLyricsWindowController: NSObject {
   private static func mainScreenVisibleFrame() -> CGRect? {
     NSScreen.main?.visibleFrame
   }
-
-  // MARK: - Colors
-
-  private static let whiteColor = CGColor(gray: 1, alpha: 1)
-  private static let clearColor = CGColor(gray: 1, alpha: 0)
 }

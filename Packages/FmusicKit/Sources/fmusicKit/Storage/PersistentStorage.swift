@@ -37,10 +37,13 @@ public class CoreDataCompanion {
     library.saveContext()
   }
 
-  public func perform(body: @escaping (_ asyncCompanion: CoreDataCompanion) -> ()) {
-    context.performAndWait {
-      body(self)
-      library.saveContext()
+  public func perform<T: Sendable>(body: @Sendable (_ companion: CoreDataCompanion) -> T) -> T {
+    let context = context
+    return context.performAndWait {
+      let companion = CoreDataCompanion(context: context)
+      let result = body(companion)
+      companion.saveContext()
+      return result
     }
   }
 }
@@ -54,23 +57,51 @@ public actor AsyncCoreDataAccessWrapper {
     self.persistentContainer = persistentContainer
   }
 
+  public enum CacheAction: Sendable {
+    case repair
+    case clearAudio
+    case evict(limitBytes: Int64)
+  }
+
+  @discardableResult
+  public func maintainCache(for account: AccountInfo, action: CacheAction) async throws -> Int {
+    let (count, failure) = try await performAndGet { companion -> (Int, String?) in
+      let files = CacheFileManager.shared
+      if case .repair = action {
+        guard let owner = companion.library.getAccount(ident: account.ident) else { return (0, nil) }
+        files.refreshSize(for: account)
+        return (try companion.library.repairMissingAudio(for: owner, files: files), nil)
+      }
+      let limit: Int64
+      if case let .evict(bytes) = action {
+        guard bytes > 0, UserDefaults.standard.bool(forKey: CacheFileManager.automaticEvictionDefaultsKey)
+        else { return (0, nil) }
+        limit = bytes
+      } else { limit = 0 }
+      var failure: String?
+      let removed = try files.cleanCache(for: account, limitBytes: limit, clearAudio: limit == 0,
+                                         library: companion.library) { failure = $0.localizedDescription }
+      return (removed, failure)
+    }
+    if count > 0 {
+      await MainActor.run {
+        NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
+      }
+    }
+    // Commit removed paths before reporting partial failures to the caller.
+    if let failure {
+      throw NSError(domain: "fmusic.cache", code: 1, userInfo: [
+        NSLocalizedDescriptionKey: "已清理 \(count) 个文件，部分缓存无法删除。\n" + failure
+      ])
+    }
+    return count
+  }
+
   public func perform(
     body: @escaping @Sendable (_ asyncCompanion: CoreDataCompanion) throws
       -> ()
   ) async throws {
-    let context = persistentContainer.newBackgroundContext()
-    NSPersistentContainer.configureContext(context)
-
-    await context.perform {
-      let library = LibraryStorage(context: context)
-      let asyncCompanion = CoreDataCompanion(context: context)
-      do {
-        try body(asyncCompanion)
-        library.saveContext()
-      } catch {
-        library.saveContext()
-      }
-    }
+    try await performAndGet(body: body)
   }
 
   public func performAndGet<T>(
@@ -81,18 +112,18 @@ public actor AsyncCoreDataAccessWrapper {
     let context = persistentContainer.newBackgroundContext()
     NSPersistentContainer.configureContext(context)
 
-    let syncRequestedValue = try await context.perform {
-      let asyncCompanion = CoreDataCompanion(context: context)
+    return try await context.perform {
       do {
-        let asyncRequestedValue = try body(asyncCompanion)
-        asyncCompanion.saveContext()
-        return asyncRequestedValue
+        let companion = CoreDataCompanion(context: context)
+        let result = try body(companion)
+        try companion.library.commitCacheChanges()
+        return result
       } catch {
-        asyncCompanion.saveContext()
+        // Never commit pending changes from a failed import or cancelled scan.
+        context.rollback()
         throw error
       }
     }
-    return syncRequestedValue
   }
 }
 

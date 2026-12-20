@@ -64,7 +64,7 @@ final class GeneralSettingsViewController: SettingsPageViewController {
       self?.promptRestartForLanguageChange()
     }
 
-    addSection(header: L10n.tr("Language"), rows: [languageRow])
+    addSection(rows: [languageRow])
 
     // MARK: Network & system
 
@@ -79,24 +79,7 @@ final class GeneralSettingsViewController: SettingsPageViewController {
       SettingsStore.notifyOfflineModeChanged()
     }
 
-    let screenLockOptions = ScreenLockPreventionPreference.allCases
-    let screenLockTitles = screenLockOptions.map(\.description)
-    let selectedScreenLock = screenLockOptions.firstIndex(
-      of: SettingsStore.screenLockPreventionPreference
-    ) ?? 0
-    let screenLockRow = makePopupRow(
-      title: L10n.tr("Prevent Screen Lock"),
-      titles: screenLockTitles,
-      selectedIndex: selectedScreenLock
-    ) { index in
-      guard index >= 0, index < screenLockOptions.count else { return }
-      SettingsStore.screenLockPreventionPreference = screenLockOptions[index]
-    }
-
-    addSection(
-      header: L10n.tr("Network & System"),
-      rows: [offlineRow, screenLockRow]
-    )
+    addSection(rows: [offlineRow])
   }
 
   private func promptRestartForLanguageChange() {

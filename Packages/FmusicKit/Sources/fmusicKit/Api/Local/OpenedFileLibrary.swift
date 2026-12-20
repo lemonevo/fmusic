@@ -54,10 +54,11 @@ public enum OpenedFileError: LocalizedError {
 private struct SingleFileItem: FileSourceMediaItem {
   let fileURL: URL
   let playablePathValue: String
-  let songID: String
+  var songID: String
   let albumID: String
   let title: String
   let artistName: String
+  let albumArtistName: String?
   let albumName: String
   let genreName: String?
   let year: Int
@@ -65,6 +66,7 @@ private struct SingleFileItem: FileSourceMediaItem {
   let duration: Int
   let size: Int
   let bitrate: Int
+  let replayGain: Float
   let contentType: String
   let artwork: Data?
   let lyrics: String?
@@ -110,10 +112,9 @@ final class OpenedFileBookmarkStore: @unchecked Sendable {
       relativeTo: nil
     ) else {
       os_log(
-        "Bookmark for opened file could not be created: %s",
+        "Bookmark for opened file could not be created",
         log: log,
-        type: .info,
-        path
+        type: .info
       )
       return
     }
@@ -155,16 +156,15 @@ final class OpenedFileBookmarkStore: @unchecked Sendable {
       bookmarkDataIsStale: &isStale
     ) else {
       os_log(
-        "Bookmark for opened file could not be resolved: %s",
+        "Bookmark for opened file could not be resolved",
         log: log,
-        type: .info,
-        path
+        type: .info
       )
       return
     }
     _ = url.startAccessingSecurityScopedResource()
     if isStale {
-      os_log("Bookmark for opened file is stale: %s", log: log, type: .info, path)
+      os_log("Bookmark for opened file is stale", log: log, type: .info)
     }
     lock.withLock { activeURLs[path] = url }
   }
@@ -218,6 +218,12 @@ public final class OpenedFileLibrary {
     let localRoot = activeLocalRoot(account: account, credentials: credentials)
     let accountObjectId = account.managedObject.objectID
 
+    var localByPath = [String: Song]()
+    if localRoot != nil {
+      for song in storage.main.library.getSongs(for: account) where song.id.hasPrefix("local_song_") {
+        if let path = song.url { localByPath[path] = song }
+      }
+    }
     var orderedSongIDs = [String]()
     var existingSongs = [String: Song]()
     var newItems = [SingleFileItem]()
@@ -228,10 +234,9 @@ public final class OpenedFileLibrary {
       guard seenPaths.insert(url.path).inserted else { continue }
       guard LocalLibraryIndexer.audioExtensions.contains(url.pathExtension.lowercased()) else {
         os_log(
-          "Opened file is not a supported audio file: %s",
+          "Opened file is not a supported audio file",
           log: log,
-          type: .info,
-          url.path
+          type: .info
         )
         continue
       }
@@ -240,11 +245,15 @@ public final class OpenedFileLibrary {
       bookmarkStore.remember(fileURL: url)
 
       if let localRoot,
-         let item = await localItem(fileURL: url, rootURL: localRoot) {
-        orderedSongIDs.append(item.songID)
-        if let existing = storage.main.library.getSong(for: account, id: item.songID) {
-          existingSongs[item.songID] = existing
+         var item = await localItem(fileURL: url, rootURL: localRoot) {
+        if let existing = localByPath[item.playablePath] {
+          existingSongs[existing.id] = existing
+          orderedSongIDs.append(existing.id)
         } else {
+          if storage.main.library.getSong(for: account, id: item.songID) != nil {
+            item.songID = "local_song_" + UUID().uuidString
+          }
+          orderedSongIDs.append(item.songID)
           newItems.append(item)
         }
         continue
@@ -258,7 +267,7 @@ public final class OpenedFileLibrary {
         orderedSongIDs.append(existing.id)
         existingSongs[existing.id] = existing
       } else {
-        os_log("Opened file could not be read: %s", log: log, type: .error, url.path)
+        os_log("Opened file could not be read", log: log, type: .error)
       }
     }
 
@@ -281,14 +290,13 @@ public final class OpenedFileLibrary {
           account: account,
           library: asyncCompanion.library
         )
-        asyncCompanion.saveContext()
+
       }
     } catch {
       os_log(
-        "Opened files could not be added to the library: %s",
+        "Opened files could not be added to the library",
         log: log,
-        type: .error,
-        error.localizedDescription
+        type: .error
       )
       return orderedSongIDs.compactMap { existingSongs[$0] }
     }
@@ -323,12 +331,10 @@ public final class OpenedFileLibrary {
       fileURL: fileURL,
       playablePathValue: relativePath,
       songID: FileSourceLibraryWriter.stableID(prefix: "local_song_", value: relativePath),
-      albumID: FileSourceLibraryWriter.stableID(
-        prefix: "local_album_",
-        value: metadata.albumKey
-      ),
+      albumID: FileSourceLibraryWriter.albumID(scope: "local", key: metadata.albumKey),
       title: metadata.title,
       artistName: metadata.artistName,
+      albumArtistName: metadata.albumArtistName,
       albumName: metadata.albumName,
       genreName: metadata.genreName,
       year: metadata.year,
@@ -336,6 +342,7 @@ public final class OpenedFileLibrary {
       duration: metadata.duration,
       size: metadata.size,
       bitrate: metadata.bitrate,
+      replayGain: metadata.replayGain,
       contentType: metadata.contentType,
       artwork: metadata.artwork,
       lyrics: metadata.lyrics,
@@ -352,20 +359,19 @@ public final class OpenedFileLibrary {
       folderArtwork: LocalLibraryIndexer.folderArtwork(in: folderURL)
     ) else { return nil }
 
-    let albumIdentity = metadata.albumKey == "path:"
-      ? "path:\(folderURL.standardizedFileURL.path)"
-      : metadata.albumKey
+    let albumIdentity = FileSourceLibraryWriter.albumKey(
+      albumName: metadata.albumName, artist: metadata.artistName, albumArtist: metadata.albumArtistName,
+      directory: folderURL.standardizedFileURL.path
+    )
 
     return SingleFileItem(
       fileURL: fileURL,
       playablePathValue: OpenedFileSource.urlString(for: fileURL),
       songID: openedSongID(for: fileURL),
-      albumID: FileSourceLibraryWriter.stableID(
-        prefix: "opened_album_",
-        value: albumIdentity
-      ),
+      albumID: FileSourceLibraryWriter.albumID(scope: "opened", key: albumIdentity),
       title: metadata.title,
       artistName: metadata.artistName,
+      albumArtistName: metadata.albumArtistName,
       albumName: metadata.albumName,
       genreName: metadata.genreName,
       year: metadata.year,
@@ -373,6 +379,7 @@ public final class OpenedFileLibrary {
       duration: metadata.duration,
       size: metadata.size,
       bitrate: metadata.bitrate,
+      replayGain: metadata.replayGain,
       contentType: metadata.contentType,
       artwork: metadata.artwork,
       lyrics: metadata.lyrics,

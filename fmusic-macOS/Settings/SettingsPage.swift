@@ -34,18 +34,51 @@ enum SettingsPage: Int, CaseIterable, Sendable {
   case developer
   case about
 
+  static let categories: [SettingsPage] = [
+    .general, .displayInteraction, .playback, .lyrics, .account, .storage, .about
+  ]
+
+  var category: SettingsPage {
+    switch self {
+    case .equalizer: return .playback
+    case .library: return .account
+    case .support, .developer: return .about
+    default: return self
+    }
+  }
+
+  var sections: [SettingsPage] {
+    switch category {
+    case .playback: return [.playback, .equalizer]
+    case .account: return [.account, .library]
+    case .about: return [.about, .support, .developer]
+    default: return [self]
+    }
+  }
+
+  var categoryTitle: String {
+    switch category {
+    case .displayInteraction: return L10n.tr("Appearance")
+    case .playback: return L10n.tr("Playback & Audio")
+    case .account: return L10n.tr("Sources & Library")
+    case .storage: return L10n.tr("Storage & Cache")
+    case .about: return L10n.tr("About & Help")
+    default: return title
+    }
+  }
+
   var title: String {
     switch self {
     case .general: return L10n.tr("General")
     case .lyrics: return L10n.tr("Lyrics")
     case .displayInteraction: return L10n.tr("Display")
     case .playback: return L10n.tr("Playback")
-    case .equalizer: return L10n.tr("Audio & Effects")
+    case .equalizer: return L10n.tr("Equalizer")
     case .library: return L10n.tr("Library")
     case .storage: return L10n.tr("Storage")
     case .account: return L10n.tr("Account")
     case .support: return L10n.tr("Support")
-    case .developer: return L10n.tr("Developer")
+    case .developer: return L10n.tr("Advanced")
     case .about: return L10n.tr("About")
     }
   }
@@ -59,15 +92,15 @@ enum SettingsPage: Int, CaseIterable, Sendable {
     case .equalizer: return "chart.bar"
     case .library: return "music.note.house"
     case .storage: return "internaldrive"
-    case .account: return "person"
+    case .account: return "music.note.house"
     case .support: return "info.circle"
     case .developer: return "hammer"
-    case .about: return "doc"
+    case .about: return "info.circle"
     }
   }
 
   /// Creates the page controller for this entry (views are loaded lazily on selection).
-  func makeViewController() -> NSViewController {
+  func makeViewController() -> SettingsPageViewController {
     switch self {
     case .general: return GeneralSettingsViewController()
     case .lyrics: return LyricsSettingsViewController()

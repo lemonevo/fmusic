@@ -16,45 +16,43 @@
 //  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 
-#if canImport(AppKit)
-import AppKit
-import Darwin
+#if os(macOS)
 import MediaPlayer
+import Foundation
 
-/// macOS Now Playing center.
-///
-/// On macOS `MPNowPlayingInfoCenter` is only forwarded to the system while the app is
-/// registered as a "now playing application", and third-party Mac players normally do
-/// that through the private `MediaRemote` framework (the same framework Apple Music uses).
-/// This implementation keeps using the public `MPNowPlayingInfoCenter` for bookkeeping and
-/// additionally registers with `MediaRemote` and pushes the same dictionary there.
-///
-/// Everything is resolved with `dlsym`, so if a future macOS removes the symbols the app
-/// silently falls back to the public API instead of crashing.
 @MainActor
-final class MediaRemoteNowPlayingCenter: NowPlayingCenter {
-  private typealias SetBooleanFunction = @convention(c) (UInt8) -> Void
-  private typealias SetInfoFunction = @convention(c) (CFDictionary?) -> Void
+final class MacNowPlayingCenter: NowPlayingCenter {
+  private let publicCenter: any NowPlayingCenter
+  #if FMUSIC_LEGACY_MEDIA_REMOTE
+  private let legacy = LegacyMediaRemote()
+  #endif
+  private var publishedAt: TimeInterval = 0
+  private var publishedPosition: Double = 0
 
-  private let publicCenter = MediaPlayerNowPlayingCenter()
-  private var setNowPlayingInfo: SetInfoFunction?
+  // macOS extrapolates from the last published position. Republishing artwork
+  // on each clock tick can restart the Control Center cover transition.
+  static func canInterpolate(_ old: [String: Any], _ next: [String: Any],
+                             position: Double, interval: TimeInterval) -> Bool {
+    guard let rate = old[MPNowPlayingInfoPropertyPlaybackRate] as? NSNumber,
+          let elapsed = next[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? NSNumber,
+          abs(elapsed.doubleValue - (position + interval * rate.doubleValue)) < 0.75 else { return false }
+    func identity(_ info: [String: Any]) -> NSDictionary {
+      var fields = info
+      fields.removeValue(forKey: MPNowPlayingInfoPropertyElapsedPlaybackTime)
+      if fields[NowPlayingInfoKey.artworkIdentifier] != nil {
+        fields.removeValue(forKey: MPMediaItemPropertyArtwork)
+        fields.removeValue(forKey: NowPlayingInfoKey.artworkData)
+      }
+      return fields as NSDictionary
+    }
+    return identity(old).isEqual(identity(next))
+  }
+
   private var storedInfo: [String: Any]?
   private var storedState: NowPlayingPlaybackState = .stopped
 
-  init() {
-    guard let handle = dlopen(
-      "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
-      RTLD_LAZY
-    ) else { return }
-
-    if let symbol = dlsym(handle, "MRMediaRemoteSetCanBeNowPlayingApplication") {
-      let setCanBeNowPlaying = unsafeBitCast(symbol, to: SetBooleanFunction.self)
-      // Boolean is UInt8 in the ObjC runtime.
-      setCanBeNowPlaying(1)
-    }
-    if let symbol = dlsym(handle, "MRMediaRemoteSetNowPlayingInfo") {
-      setNowPlayingInfo = unsafeBitCast(symbol, to: SetInfoFunction.self)
-    }
+  init(publicCenter: any NowPlayingCenter = MediaPlayerNowPlayingCenter()) {
+    self.publicCenter = publicCenter
   }
 
   // MARK: - NowPlayingCenter
@@ -62,9 +60,22 @@ final class MediaRemoteNowPlayingCenter: NowPlayingCenter {
   var nowPlayingInfo: [String: Any]? {
     get { storedInfo }
     set {
+      let now = ProcessInfo.processInfo.systemUptime
+      if let previous = storedInfo, let next = newValue,
+         Self.canInterpolate(previous, next, position: publishedPosition, interval: now - publishedAt) {
+        storedInfo = next
+        return
+      }
+      publishedAt = now
+      publishedPosition = (newValue?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? NSNumber)?.doubleValue ?? 0
       storedInfo = newValue
-      publicCenter.nowPlayingInfo = newValue
-      pushToMediaRemote()
+      #if FMUSIC_LEGACY_MEDIA_REMOTE
+      if legacy.publish(newValue) { return }
+      #endif
+      var publicInfo = newValue
+      publicInfo?.removeValue(forKey: NowPlayingInfoKey.artworkData)
+      publicInfo?.removeValue(forKey: NowPlayingInfoKey.artworkIdentifier)
+      publicCenter.nowPlayingInfo = publicInfo
     }
   }
 
@@ -73,24 +84,45 @@ final class MediaRemoteNowPlayingCenter: NowPlayingCenter {
     set {
       storedState = newValue
       publicCenter.playbackState = newValue
-      // MediaRemote derives playback state from the playback-rate/elapsed keys.
-      pushToMediaRemote()
+      // The accompanying metadata update already includes rate and position.
     }
   }
 
-  private func pushToMediaRemote() {
-    guard let setNowPlayingInfo else { return }
-    guard let storedInfo else {
-      setNowPlayingInfo(nil)
+}
+
+#if FMUSIC_LEGACY_MEDIA_REMOTE
+import Darwin
+
+// Local compatibility builds only. Resolve the publisher before registering.
+@MainActor
+final class LegacyMediaRemote {
+  private typealias SetBooleanFunction = @convention(c) (UInt8) -> Void
+  private typealias SetInfoFunction = @convention(c) (CFDictionary?) -> Void
+  private var setNowPlayingInfo: SetInfoFunction?
+
+  init() {
+    guard let handle = dlopen(
+      "/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote",
+      RTLD_LAZY
+    ) else { return }
+
+    guard let send = dlsym(handle, "MRMediaRemoteSetNowPlayingInfo"),
+          let register = dlsym(handle, "MRMediaRemoteSetCanBeNowPlayingApplication") else {
+      dlclose(handle)
       return
     }
-    // MediaRemote protobuf-encodes the dictionary and asserts on unexpected objects
-    // (MPMediaItemArtwork for example), so only forward a sanitized, plist-only copy.
-    setNowPlayingInfo(Self.mediaRemoteInfo(from: storedInfo) as CFDictionary)
+    setNowPlayingInfo = unsafeBitCast(send, to: SetInfoFunction.self)
+    unsafeBitCast(register, to: SetBooleanFunction.self)(1)
+  }
+
+  func publish(_ info: [String: Any]?) -> Bool {
+    guard let setNowPlayingInfo else { return false }
+    setNowPlayingInfo(info.map { Self.mediaRemoteInfo(from: $0) as CFDictionary })
+    return true
   }
 
   /// Maps the MediaPlayer keys the shared core produces to the keys MediaRemote expects.
-  private static func mediaRemoteInfo(from info: [String: Any]) -> [String: Any] {
+  static func mediaRemoteInfo(from info: [String: Any]) -> [String: Any] {
     var result: [String: Any] = [:]
     if let title = info[MPMediaItemPropertyTitle] as? String {
       result["kMRMediaRemoteNowPlayingInfoTitle"] = title
@@ -116,11 +148,18 @@ final class MediaRemoteNowPlayingCenter: NowPlayingCenter {
     if let mediaType = info[MPNowPlayingInfoPropertyMediaType] as? NSNumber {
       result["kMRMediaRemoteNowPlayingInfoMediaType"] = mediaType
     }
-    if let artworkData = info[NowPlayingInfoKey.artworkData] as? Data {
+    if let id = info[MPMediaItemPropertyPersistentID] as? NSNumber {
+      result["kMRMediaRemoteNowPlayingInfoUniqueIdentifier"] = id
+    }
+    if let artworkData = info[NowPlayingInfoKey.artworkData] as? Data, !artworkData.isEmpty {
+      if let identifier = info[NowPlayingInfoKey.artworkIdentifier] as? String {
+        result["kMRMediaRemoteNowPlayingInfoArtworkIdentifier"] = identifier
+      }
       result["kMRMediaRemoteNowPlayingInfoArtworkData"] = artworkData as NSData
-      result["kMRMediaRemoteNowPlayingInfoArtworkMIMEType"] = "image/png"
+      result["kMRMediaRemoteNowPlayingInfoArtworkMIMEType"] = artworkData.starts(with: [0xff, 0xd8]) ? "image/jpeg" : "image/png"
     }
     return result
   }
 }
+#endif
 #endif

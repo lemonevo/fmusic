@@ -53,6 +53,13 @@ public class Song: AbstractPlayable, Identifyable {
     }
   }
 
+  public var artistDisplay: String? { managedObject.artistDisplay ?? artist?.name }
+
+  public var performers: [Artist] {
+    let credits = (managedObject.performers?.array as? [ArtistMO] ?? []).map { Artist(managedObject: $0) }
+    return credits.isEmpty ? [artist].compactMap { $0 } : credits
+  }
+
   public var artist: Artist? {
     get {
       guard let artistMO = managedObject.artist else { return nil }
@@ -106,7 +113,7 @@ public class Song: AbstractPlayable, Identifyable {
   }
 
   override public var creatorName: String {
-    L10n.trPlaceholder(artist?.name ?? "Unknown Artist")
+    L10n.trPlaceholder(artistDisplay ?? "Unknown Artist")
   }
 
   public var detailInfo: String {

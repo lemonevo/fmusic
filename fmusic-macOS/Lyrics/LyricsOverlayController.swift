@@ -35,6 +35,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
   private var desktopPanel: DesktopLyricsWindowController?
   private var menuBarController: MenuBarLyricsController?
   private var loadedSongID: String?
+  private var loadGeneration = 0
   // Set once the lyrics lookup for the current song returned, so settings changes do not
   // re-read the same missing or empty lyrics file on every refresh.
   private var resolvedSongID: String?
@@ -50,8 +51,6 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
   private var isDesktopNextLineShown = true
   private var cachedGlobalOffsetMs = 0
   private var isLyricsOffsetObserverRegistered = false
-  private static let songOffsetDefaultsKey = "fmusic.desktopLyrics.songOffsets"
-  private var overlaySongOffsetsCache: [String: Int]?
 
   // MARK: State
 
@@ -117,6 +116,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
     menuBarController?.remove()
     menuBarController = nil
     tracker.setLyrics(nil)
+    loadGeneration &+= 1
     loadedSongID = nil
     resolvedSongID = nil
     isLoadingLyrics = false
@@ -184,23 +184,16 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
 
   // MARK: - MusicPlayable
 
-  func didStartPlayingFromBeginning() {
-    guard isStarted else { return }
-    desktopPanel?.setPlaying(true)
-    loadLyricsIfNeeded()
-    render(at: player.elapsedTime)
-  }
+  func didStartPlayingFromBeginning() {}
 
   func didStartPlaying() {
     guard isStarted else { return }
     desktopPanel?.setPlaying(true)
-    guard let songID = player.currentlyPlaying?.id else {
+    guard player.currentlyPlaying != nil else {
       resetPlaybackState()
       return
     }
-    if songID != loadedSongID {
-      loadLyricsIfNeeded()
-    }
+    loadLyricsIfNeeded()
     render(at: player.elapsedTime)
   }
 
@@ -243,6 +236,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
 
   private func resetPlaybackState() {
     tracker.setLyrics(nil)
+    loadGeneration &+= 1
     loadedSongID = nil
     resolvedSongID = nil
     isLoadingLyrics = false
@@ -270,6 +264,9 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
        tracker.hasLyrics || isLoadingLyrics || resolvedSongID == songID {
       return
     }
+    loadGeneration &+= 1
+    let generation = loadGeneration
+    isLoadingLyrics = false
     loadedSongID = songID
     resolvedSongID = nil
     tracker.setLyrics(nil)
@@ -286,7 +283,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
     isLoadingLyrics = true
     Task { @MainActor in
       defer {
-        if self.loadedSongID == songID {
+        if self.loadGeneration == generation {
           self.isLoadingLyrics = false
         }
       }
@@ -294,7 +291,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
       // resolved; an empty result (no lyrics file) is a valid answer.
       guard let lyricsList = try? await FmusicKit.shared.getMeta(account.info)
         .librarySyncer.parseLyrics(relFilePath: lyricsRelFilePath),
-        self.loadedSongID == songID
+        self.loadGeneration == generation, self.loadedSongID == songID
       else { return }
       self.resolvedSongID = songID
       guard let structuredLyrics = lyricsList.getFirstSyncedLyricsOrUnsyncedAsDefault()
@@ -321,6 +318,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
           let songID = notification.userInfo?["songID"] as? String,
           player.currentlyPlaying?.id == songID
     else { return }
+    loadedSongID = nil
     resolvedSongID = nil
     loadLyricsIfNeeded()
     render(at: player.elapsedTime)
@@ -339,8 +337,7 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
     guard isFeatureEnabled else { return }
     // The overlay adds a per-song correction to the global lyrics offset so
     // the sync panel can tune one track without touching every song.
-    let songOffset = player.currentlyPlaying
-      .flatMap { overlaySongOffsets[$0.id] } ?? 0
+    let songOffset = TrackLyricTiming.correction(player.currentlyPlaying)
     let snapshot = tracker.snapshot(
       at: seconds,
       userOffsetMs: cachedGlobalOffsetMs + songOffset
@@ -462,34 +459,11 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
 
   // MARK: - Overlay lyrics offset
 
-  private var overlaySongOffsets: [String: Int] {
-    get {
-      if let cache = overlaySongOffsetsCache { return cache }
-      let loaded = UserDefaults.standard.dictionary(
-        forKey: Self.songOffsetDefaultsKey
-      ) as? [String: Int] ?? [:]
-      overlaySongOffsetsCache = loaded
-      return loaded
-    }
-    set {
-      // Keep the per-song offset store bounded; most songs never get a custom offset.
-      var bounded = newValue
-      if bounded.count > 300 {
-        let overflow = bounded.count - 300
-        for key in bounded.keys.prefix(overflow) {
-          bounded.removeValue(forKey: key)
-        }
-      }
-      overlaySongOffsetsCache = bounded
-      UserDefaults.standard.set(bounded, forKey: Self.songOffsetDefaultsKey)
-    }
-  }
-
   private func overlayOffsetSnapshot() -> OverlayOffsetSnapshot? {
     guard let playable = player.currentlyPlaying else { return nil }
     return OverlayOffsetSnapshot(
       songID: playable.id,
-      songMilliseconds: overlaySongOffsets[playable.id] ?? 0,
+      songMilliseconds: TrackLyricTiming.correction(playable),
       globalMilliseconds: cachedGlobalOffsetMs
     )
   }
@@ -499,15 +473,8 @@ final class LyricsOverlayController: NSObject, MusicPlayable {
     for songID: String
   )
     -> OverlayOffsetSnapshot? {
-    var offsets = overlaySongOffsets
-    let clamped = min(5_000, max(-5_000, milliseconds))
-    if clamped == 0 {
-      offsets.removeValue(forKey: songID)
-    } else {
-      offsets[songID] = clamped
-    }
-    overlaySongOffsets = offsets
-    render(at: player.elapsedTime)
+    guard let track = player.currentlyPlaying, track.id == songID else { return nil }
+    TrackLyricTiming.set(milliseconds, for: track)
     return overlayOffsetSnapshot()
   }
 }

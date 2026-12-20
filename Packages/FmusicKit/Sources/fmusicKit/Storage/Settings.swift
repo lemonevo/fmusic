@@ -451,10 +451,14 @@ public struct AccountSetting: Sendable, Codable {
     set { _libraryIndexVersion = newValue }
   }
 
-  private var _loginCredentials: LoginCredentials? = nil
+  fileprivate var credentialID: UUID?
+  fileprivate var _loginCredentials: LoginCredentials? = nil
   public var loginCredentials: LoginCredentials? {
     get { _loginCredentials }
-    set { _loginCredentials = newValue }
+    set {
+      _loginCredentials = newValue
+      credentialID = nil
+    }
   }
 
   private var _themePreference: ThemePreference = .defaultValue
@@ -606,7 +610,7 @@ public struct fmusicSettings: Sendable, Codable {
           forKey: PersistentStorage.UserDefaultsKey.SettingsApp.rawValue
         )
         Self.decodeCache.store(key: .SettingsApp, data: data, value: newValue)
-      } catch {}
+      } catch { Self.reportAccountError(error) }
     }
   }
 
@@ -627,28 +631,152 @@ public struct fmusicSettings: Sendable, Codable {
           forKey: PersistentStorage.UserDefaultsKey.SettingsUser.rawValue
         )
         Self.decodeCache.store(key: .SettingsUser, data: data, value: newValue)
-      } catch {}
+      } catch { Self.reportAccountError(error) }
     }
   }
 
-  private var _accountSettings: AccountSettings = .init()
+  private static let accountStore = AccountStore(defaults: .standard, vault: SystemCredentialVault())
+
   public var accounts: AccountSettings {
-    get {
-      guard let data = Self.settingsData(for: .SettingsAccount) else { return _accountSettings }
-      return Self.decodeCache.value(key: .SettingsAccount, data: data) {
-        try Self.decoder.decode(AccountSettings.self, from: $0)
-      } ?? _accountSettings
-    }
+    get { Self.accountStore.load() }
     set {
-      _accountSettings = newValue
+      do { try Self.accountStore.save(newValue) }
+      catch { Self.reportAccountError(error) }
+    }
+  }
+
+  public static func prepareAccounts() throws { try accountStore.prepare() }
+
+  public func persistLogin(_ credentials: LoginCredentials) throws {
+    var updated = accounts
+    updated.login(credentials)
+    try Self.accountStore.save(updated)
+  }
+
+  public func persistLogout(_ info: AccountInfo) throws {
+    var updated = accounts
+    updated.logout(info)
+    try Self.accountStore.save(updated)
+  }
+
+  public static let accountPersistenceFailure = Notification.Name("fmusic.accountPersistenceFailure")
+  fileprivate static func reportAccountError(_ error: Error) {
+    let message = error.localizedDescription
+    DispatchQueue.main.async {
+      NotificationCenter.default.post(name: accountPersistenceFailure, object: message)
+    }
+  }
+}
+
+/// Keep hydrated credentials in memory. Only a random reference is persisted for remote sources.
+final class AccountStore: @unchecked Sendable {
+  private let lock = NSLock()
+  private let defaults: UserDefaults
+  private let vault: any CredentialVault
+  private let key = PersistentStorage.UserDefaultsKey.SettingsAccount.rawValue
+  private var cached: (Data, AccountSettings)?
+
+  init(defaults: UserDefaults, vault: any CredentialVault) {
+    self.defaults = defaults
+    self.vault = vault
+  }
+
+  func load() -> AccountSettings {
+    lock.withLock {
+      guard let data = defaults.data(forKey: key) else { return AccountSettings() }
+      if let cached, cached.0 == data { return cached.1 }
+      guard var settings = try? JSONDecoder().decode(AccountSettings.self, from: data) else {
+        return AccountSettings()
+      }
+      for (account, setting) in settings._accounts {
+        guard let id = setting.credentialID else { continue }
+        settings._accounts[account]?._loginCredentials = nil
+        if let bytes = try? vault.read(id),
+           let credentials = try? JSONDecoder().decode(LoginCredentials.self, from: bytes),
+           Account.createInfo(credentials: credentials) == account {
+          settings._accounts[account]?._loginCredentials = credentials
+        }
+      }
+      cached = (data, settings)
+      return settings
+    }
+  }
+
+  func prepare() throws {
+    let accounts = load()
+    if accounts._accounts.values.contains(where: { $0.credentialID != nil && $0.loginCredentials == nil }) {
+      throw CredentialError.inaccessible
+    }
+    try lock.withLock {
+      if let data = defaults.data(forKey: key), cached?.0 != data { throw CredentialError.invalid }
+      cleanUp([], retaining: accounts)
+    }
+    if accounts._accounts.values.contains(where: Self.needsVault) {
+      try save(accounts)
+    }
+  }
+
+  private static func needsVault(_ setting: AccountSetting) -> Bool {
+    guard setting.credentialID == nil, let login = setting.loginCredentials else { return false }
+    return login.backendApi != .local || !login.password.isEmpty || !login.httpHeaders.isEmpty
+  }
+
+  /// Never retry deletion of a credential still referenced by the current preferences.
+  private func cleanUp(_ obsolete: [UUID], retaining accounts: AccountSettings) {
+    let pendingKey = key + ".pendingCredentialRemoval"
+    let pending = defaults.stringArray(forKey: pendingKey) ?? []
+    let retained = Set(accounts._accounts.values.compactMap { $0.credentialID })
+    let removals = Set(obsolete + pending.compactMap(UUID.init(uuidString:))).subtracting(retained)
+    guard !removals.isEmpty || !pending.isEmpty else { return }
+    var failed = [String]()
+    for id in removals {
+      do { try vault.remove(id) }
+      catch { failed.append(id.uuidString) }
+    }
+    if failed.isEmpty {
+      defaults.removeObject(forKey: pendingKey)
+    } else {
+      defaults.set(failed, forKey: pendingKey)
+      fmusicSettings.reportAccountError(CredentialError.cleanup)
+    }
+  }
+
+  func save(_ value: AccountSettings) throws {
+    try lock.withLock {
+      let decoder = JSONDecoder()
+      let encoder = JSONEncoder()
+      let previous = try defaults.data(forKey: key).map { try decoder.decode(AccountSettings.self, from: $0) }
+      var hydrated = value
+      var stored = value
+      var created = [UUID]()
       do {
-        let data = try Self.encoder.encode(_accountSettings)
-        UserDefaults.standard.set(
-          data,
-          forKey: PersistentStorage.UserDefaultsKey.SettingsAccount.rawValue
-        )
-        Self.decodeCache.store(key: .SettingsAccount, data: data, value: newValue)
-      } catch {}
+        for (account, setting) in value._accounts {
+          if let id = setting.credentialID, previous?._accounts[account]?.credentialID != id {
+            // A stale settings snapshot must not undo a logout or password change.
+            throw CredentialError.invalid
+          }
+          if Self.needsVault(setting), let credentials = setting.loginCredentials {
+            guard Account.createInfo(credentials: credentials) == account else { throw CredentialError.invalid }
+            let id = UUID()
+            let data = try encoder.encode(credentials)
+            try vault.insert(data, id: id)
+            created.append(id)
+            guard try vault.read(id) == data else { throw CredentialError.invalid }
+            stored._accounts[account]?.credentialID = id
+            hydrated._accounts[account]?.credentialID = id
+          }
+          if stored._accounts[account]?.credentialID != nil {
+            stored._accounts[account]?._loginCredentials = nil
+          }
+        }
+        let data = try encoder.encode(stored)
+        defaults.set(data, forKey: key)
+        cached = (data, hydrated)
+      } catch {
+        cleanUp(created, retaining: previous ?? AccountSettings())
+        throw error
+      }
+      cleanUp(previous?._accounts.values.compactMap { $0.credentialID } ?? [], retaining: stored)
     }
   }
 }

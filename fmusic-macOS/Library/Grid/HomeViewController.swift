@@ -36,7 +36,7 @@ final class HomeViewController: NSViewController {
   }
 
   private struct Section {
-    enum Kind {
+    enum Kind: String, CaseIterable {
       case random
       case recent
       case newest
@@ -48,13 +48,7 @@ final class HomeViewController: NSViewController {
   }
 
   private enum SectionVisibility {
-    static func key(for kind: Section.Kind) -> String {
-      switch kind {
-      case .random: return "fmusic.home.random"
-      case .recent: return "fmusic.home.recent"
-      case .newest: return "fmusic.home.newest"
-      }
-    }
+    static func key(for kind: Section.Kind) -> String { "fmusic.home." + kind.rawValue }
 
     static func isEnabled(_ kind: Section.Kind) -> Bool {
       let key = key(for: kind)
@@ -67,21 +61,13 @@ final class HomeViewController: NSViewController {
     }
   }
 
-  func presentSectionEditor() {
-    showEditMenu()
-  }
-
   @objc
   private func showEditMenu() {
     let menu = NSMenu()
-    let header = NSMenuItem(title: L10n.tr("Edit"), action: nil, keyEquivalent: "")
-    header.isEnabled = false
-    menu.addItem(header)
-    menu.addItem(.separator())
     let entries: [(Section.Kind, String)] = [
-      (.random, L10n.tr("Random Albums")),
       (.recent, L10n.tr("Recently Played Albums")),
       (.newest, L10n.tr("Newest Albums")),
+      (.random, L10n.tr("Random Albums")),
     ]
     for (kind, title) in entries {
       let item = NSMenuItem(
@@ -90,9 +76,8 @@ final class HomeViewController: NSViewController {
         keyEquivalent: ""
       )
       item.target = self
-      item.representedObject = title
+      item.representedObject = kind.rawValue
       item.state = SectionVisibility.isEnabled(kind) ? .on : .off
-      item.identifier = NSUserInterfaceItemIdentifier(SectionVisibility.key(for: kind))
       menu.addItem(item)
     }
     menu.popUp(
@@ -104,21 +89,19 @@ final class HomeViewController: NSViewController {
 
   @objc
   private func toggleSection(_ sender: NSMenuItem) {
-    guard let identifier = sender.identifier?.rawValue else { return }
-    let enabled = sender.state == .off
-    UserDefaults.standard.set(enabled, forKey: identifier)
+    guard let value = sender.representedObject as? String, let kind = Section.Kind(rawValue: value)
+    else { return }
+    SectionVisibility.set(kind, enabled: sender.state == .off)
     reloadHome()
   }
 
   private enum Metrics {
-    static let albumsPerSection = 6
-    static let largeTitleTopInset: CGFloat = 20
+    static let albumsPerSection = 4
     static let pageInset: CGFloat = 24
     static let targetItemWidth: CGFloat = 100
     static let maxColumns = 4
   }
 
-  private let titleLabel = NSTextField(labelWithString: L10n.tr("Home"))
   private let subtitleLabel = NSTextField(labelWithString: "")
   private let editButton = NSButton()
   private let scrollView = NSScrollView()
@@ -126,16 +109,13 @@ final class HomeViewController: NSViewController {
   private let emptyLabel = NSTextField(labelWithString: "")
 
   private var sections: [Section] = []
-  private var reloadGeneration = 0
+  private var pendingLoad: Task<Void, Never>?
   private var lastLayoutWidth: CGFloat = 0
 
   // MARK: - Lifecycle
 
   override func loadView() {
     let root = ThemedBackgroundView()
-
-    titleLabel.font = MacTheme.largeTitleFont
-    titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
     subtitleLabel.font = MacTheme.secondaryFont
     subtitleLabel.textColor = MacTheme.secondaryTextColor
@@ -155,8 +135,7 @@ final class HomeViewController: NSViewController {
     emptyLabel.isHidden = true
     emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
-    root.addSubview(titleLabel)
-    editButton.title = L10n.tr("Edit")
+    editButton.title = L10n.tr("Edit Home")
     editButton.font = .systemFont(ofSize: 12, weight: .medium)
     editButton.isBordered = false
     editButton.bezelStyle = .regularSquare
@@ -171,24 +150,12 @@ final class HomeViewController: NSViewController {
     root.addSubview(emptyLabel)
 
     NSLayoutConstraint.activate([
-      titleLabel.leadingAnchor.constraint(
-        equalTo: root.leadingAnchor,
-        constant: Metrics.pageInset
-      ),
-      titleLabel.topAnchor.constraint(
-        equalTo: root.topAnchor,
-        constant: Metrics.largeTitleTopInset
-      ),
-      titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -24),
-
-      subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-      subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-      subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -110),
-
-      editButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-      editButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-
-      scrollView.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 8),
+      subtitleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: Metrics.pageInset),
+      subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: editButton.leadingAnchor, constant: -12),
+      subtitleLabel.centerYAnchor.constraint(equalTo: editButton.centerYAnchor),
+      editButton.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+      editButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -Metrics.pageInset),
+      scrollView.topAnchor.constraint(equalTo: editButton.bottomAnchor, constant: 8),
       scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
       scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
       scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -284,9 +251,20 @@ final class HomeViewController: NSViewController {
 
   @objc
   private func reloadHome() {
+    loadSections(randomOnly: false)
+  }
+
+  private func loadSections(randomOnly: Bool) {
     let storage = FmusicKit.shared.storage
-    reloadGeneration += 1
-    let generation = reloadGeneration
+    pendingLoad?.cancel()
+    guard Section.Kind.allCases.contains(where: SectionVisibility.isEnabled) else {
+      sections = []
+      collectionView.reloadData()
+      subtitleLabel.stringValue = ""
+      emptyLabel.stringValue = L10n.tr("All sections are hidden. Choose Edit Home to show them.")
+      emptyLabel.isHidden = false
+      return
+    }
     guard let accountInfo = storage.settings.accounts.active else {
       sections = []
       collectionView.reloadData()
@@ -300,38 +278,41 @@ final class HomeViewController: NSViewController {
     let showRecent = SectionVisibility.isEnabled(.recent)
     let showNewest = SectionVisibility.isEnabled(.newest)
     let perSection = Metrics.albumsPerSection
+    let retained = Set(sections.filter { $0.kind != .random }.flatMap { $0.albums.map(\.managedObject.objectID) })
+    let previous = Set(sections.first { $0.kind == .random }?.albums.map(\.managedObject.objectID) ?? [])
 
-    Task { [weak self] in
-      guard let self else { return }
-      let fetched = try? await storage.async.performAndGet { companion
-        -> HomeSnapshot in
+    pendingLoad = Task { [weak self] in
+      guard !Task.isCancelled else { return }
+      let fetched = try? await storage.async.performAndGet { companion -> HomeSnapshot in
         let account = companion.library.getAccount(managedObjectId: accountID)
         var result = HomeSnapshot()
-        let random = companion.library.getRandomAlbums(
-          for: account,
-          count: perSection,
-          onlyCached: false
-        )
-        let fallbackRandom = random.isEmpty
-          ? Array(companion.library.getAlbums(for: account).prefix(perSection))
-          : random
-        result.random = fallbackRandom.map(\.managedObject.objectID)
-        result.recent = companion.library.getRecentAlbums(
-          for: account,
-          offset: 0,
-          count: perSection
-        ).map(\.managedObject.objectID)
-        result.newest = companion.library.getNewestAlbums(
-          for: account,
-          offset: 0,
-          count: perSection
-        ).map(\.managedObject.objectID)
+        var used = randomOnly ? retained : []
+        if !randomOnly, showRecent {
+          result.recent = companion.library.getRecentAlbums(
+            for: account, offset: 0, count: perSection
+          ).map(\.managedObject.objectID)
+          used.formUnion(result.recent)
+        }
+        if !randomOnly, showNewest {
+          let candidates = companion.library.getNewestAlbums(
+            for: account, offset: 0, count: perSection + used.count
+          ).map(\.managedObject.objectID)
+          result.newest = Array(candidates.filter { !used.contains($0) }.prefix(perSection))
+          used.formUnion(result.newest)
+        }
+        if showRandom {
+          let candidates = companion.library.getRandomAlbums(
+            for: account, count: perSection + used.count + previous.count, onlyCached: false
+          ).map(\.managedObject.objectID).filter { !used.contains($0) }
+          let fresh = candidates.filter { !previous.contains($0) }
+          result.random = Array((fresh + candidates.filter(previous.contains)).prefix(perSection))
+        }
+        if randomOnly { return result }
         result.albumCount = companion.library.getAlbumCount(for: account)
         return result
       }
-      guard generation == self.reloadGeneration,
-            storage.settings.accounts.active == accountInfo else { return }
-
+      guard !Task.isCancelled, let self, storage.settings.accounts.active == accountInfo else { return }
+      self.pendingLoad = nil
       let context = storage.main.context
       func albums(_ ids: [NSManagedObjectID]) -> [Album] {
         ids.compactMap { context.object(with: $0) as? AlbumMO }
@@ -340,15 +321,14 @@ final class HomeViewController: NSViewController {
       let snapshot = fetched ?? HomeSnapshot()
       var newSections = [Section]()
       let random = albums(snapshot.random)
-      if !random.isEmpty, showRandom {
-        newSections.append(Section(
-          kind: .random,
-          title: L10n.tr("Random Albums"),
-          albums: random
-        ))
+      if randomOnly {
+        guard !random.isEmpty, let index = sections.firstIndex(where: { $0.kind == .random }) else { return }
+        sections[index].albums = random
+        collectionView.reloadSections(IndexSet(integer: index))
+        return
       }
       let recent = albums(snapshot.recent)
-      if !recent.isEmpty, showRecent {
+      if !recent.isEmpty {
         newSections.append(Section(
           kind: .recent,
           title: L10n.tr("Recently Played Albums"),
@@ -356,11 +336,18 @@ final class HomeViewController: NSViewController {
         ))
       }
       let newest = albums(snapshot.newest)
-      if !newest.isEmpty, showNewest {
+      if !newest.isEmpty {
         newSections.append(Section(
           kind: .newest,
           title: L10n.tr("Newest Albums"),
           albums: newest
+        ))
+      }
+      if !random.isEmpty {
+        newSections.append(Section(
+          kind: .random,
+          title: L10n.tr("Random Albums"),
+          albums: random
         ))
       }
       self.sections = newSections
@@ -368,28 +355,17 @@ final class HomeViewController: NSViewController {
       self.subtitleLabel.stringValue = snapshot.albumCount > 0
         ? LibraryCountText.albums(snapshot.albumCount)
         : ""
-      self.emptyLabel.stringValue = L10n.tr("No %@", L10n.tr("Albums"))
+      self.emptyLabel.stringValue = snapshot.albumCount > 0
+        ? L10n.tr("No albums in the selected sections. Choose Edit Home to show more.")
+        : L10n.tr("No %@", L10n.tr("Albums"))
       self.emptyLabel.isHidden = !newSections.isEmpty
     }
   }
 
   /// Re-rolls only the 随机专辑 section without touching the other sections.
   private func shuffleRandomAlbums() {
-    guard let index = sections.firstIndex(where: { $0.kind == .random }) else { return }
-    let storage = FmusicKit.shared.storage
-    guard let accountInfo = storage.settings.accounts.active else { return }
-    let library = storage.main.library
-    let account = library.getAccount(info: accountInfo)
-    var random = library.getRandomAlbums(
-      for: account,
-      count: Metrics.albumsPerSection,
-      onlyCached: false
-    )
-    if random.isEmpty {
-      random = Array(library.getAlbums(for: account).prefix(Metrics.albumsPerSection))
-    }
-    sections[index].albums = random
-    collectionView.reloadData()
+    guard pendingLoad == nil else { return }
+    loadSections(randomOnly: true)
   }
 
   @objc

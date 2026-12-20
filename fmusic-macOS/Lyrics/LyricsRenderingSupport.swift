@@ -61,25 +61,6 @@ struct LyricsSyllableTiming: Equatable {
     guard duration > 0.001 else { return seconds >= end ? 1 : 0 }
     return CGFloat(min(max((seconds - start) / duration, 0), 1))
   }
-
-  /// Sustained-note glow intensity (0...1), inspired by LyricsX-Next:
-  /// activates above ~0.45 s, clearly visible around 1.0 s, peaks at ~1.6 s,
-  /// with a smooth attack and gentle release after the note ends.
-  func glowIntensity(at seconds: TimeInterval) -> CGFloat {
-    guard isWordTimed else { return 0 }
-    let dur = duration
-    guard dur > 0.45 else { return 0 }
-    let durationFactor = CGFloat(min(max((dur - 0.45) / (1.60 - 0.45), 0), 1))
-    let p = progress(at: seconds)
-    guard p > 0.001 else { return 0 }
-    if seconds <= end {
-      let attack = min(p / 0.25, 1)
-      return durationFactor * attack
-    } else {
-      let decay = CGFloat(max(0, 1 - (seconds - end) / 0.30))
-      return durationFactor * decay
-    }
-  }
 }
 
 // MARK: - LyricsTimingMap
@@ -441,96 +422,348 @@ final class LyricsSyllableMaskLayer: CALayer {
   }
 }
 
-// MARK: - LyricsGlowMaskLayer
+/// One syllable's glyphs, rasterized on their own so the sung word can float
+/// independently. The image is padded for the text shadow; `rect` is the
+/// unpadded glyph box in the line's bottom-left coordinate space.
+struct LyricsGlyphRender {
+  let index: Int
+  let duration: TimeInterval
+  let rect: CGRect
+  let imageSize: CGSize
+  let dimImage: CGImage
+  let brightImage: CGImage
+  /// Tight glyph halo revealed by the same mask as the sung ink.
+  let glowImage: CGImage
+  let glyphWidth: CGFloat
+  let pad: CGFloat
+}
 
-/// Reveals a soft, feathered glow raster only behind sustained-note syllables whose
-/// `glowIntensity(at:)` is above zero. Uses a radial gradient mask per syllable so
-/// the glow hugs the individual glyph smoothly without hard rectangular clipping or
-/// bleeding into neighboring characters.
-final class LyricsGlowMaskLayer: CALayer {
-  private struct Entry {
-    let syllableIndex: Int
-    let layer: CAGradientLayer
+// MARK: - Emphasis envelope
+
+/// Long held notes swell and glow the way LyricsX emphasizes a sustained word.
+/// The envelope only affects presentation; the karaoke reveal keeps its own timing.
+enum LyricsEmphasis {
+  static func value(progress: CGFloat, duration: TimeInterval) -> CGFloat {
+    guard duration > 0.45, progress > 0, progress < 1 else { return 0 }
+    let sustained = smooth((duration - 0.45) / 0.95)
+    let swell = smoother(progress / 0.28) * (1 - smoother((progress - 0.80) / 0.20))
+    return sustained * swell
   }
 
-  private var entries = [Entry]()
-  private var syllableRects = [[CGRect]]()
-  private static let haloPadding: CGFloat = 6
-  private static let white = CGColor(gray: 1, alpha: 1)
-  private static let midWhite = CGColor(gray: 1, alpha: 0.75)
-  private static let clear = CGColor(gray: 1, alpha: 0)
-
-  override init() {
-    super.init()
-    masksToBounds = false
-    isOpaque = false
+  static func smooth(_ value: CGFloat) -> CGFloat {
+    let t = min(1, max(0, value))
+    return t * t * (3 - 2 * t)
   }
 
-  override init(layer: Any) {
-    super.init(layer: layer)
-    if let other = layer as? LyricsGlowMaskLayer {
-      self.syllableRects = other.syllableRects
-    }
+  // Zero velocity at both ends, so short notes never kick.
+  static func smoother(_ value: CGFloat) -> CGFloat {
+    let t = min(1, max(0, value))
+    return t * t * t * (t * (t * 6 - 15) + 10)
+  }
+}
+
+extension LyricsEmphasis {
+  /// LyricsX Next's per-word envelope: a 1.5% grow-in, a small sine bob while
+  /// the syllable is being sung, and a stronger lift on sustained notes. Only
+  /// scale/lift are returned; the karaoke reveal keeps its own timing.
+  static func wave(
+    progress: CGFloat,
+    duration: TimeInterval,
+    lineHeight: CGFloat
+  )
+    -> (scale: CGFloat, lift: CGFloat) {
+    let p = min(1, max(0, progress))
+    let grow = 0.985 + 0.015 * smoother(p / 0.22)
+    let bob = pow(sin(Double.pi * p), 2) * 0.012
+    let emphasis = value(progress: p, duration: duration)
+    let scale = grow + CGFloat(bob) + 0.055 * emphasis
+    let lift = (0.035 * emphasis + CGFloat(bob) * 0.5) * lineHeight
+    return (scale, lift)
+  }
+}
+
+
+@MainActor
+final class LyricsWordWave {
+  let layer = CALayer()
+  private var syllableBundles: [SyllableLayerBundle] = []
+  private var motionGroupRuntimes: [MotionGroupRuntime] = []
+  private var lineHeight: CGFloat = 0
+  private var dark = true
+  private var lastProgress: [CGFloat] = []
+  var isEmpty: Bool { syllableBundles.isEmpty }
+
+  func clear() {
+    layer.sublayers = nil
+    syllableBundles.removeAll(keepingCapacity: true)
+    motionGroupRuntimes.removeAll(keepingCapacity: true)
+    lastProgress = []
   }
 
-  @available(*, unavailable)
-  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-  func setFrameWithoutAnimation(_ newFrame: CGRect) {
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    frame = newFrame
-    CATransaction.commit()
-  }
-
-  func update(rects: [[CGRect]]) {
-    guard rects != syllableRects else { return }
-    syllableRects = rects
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    entries.forEach { $0.layer.removeFromSuperlayer() }
-    entries = rects.enumerated().flatMap { syllableIndex, syllableRectangles in
-      syllableRectangles.map { rect in
-        let layer = CAGradientLayer()
-        layer.type = .radial
-        layer.startPoint = CGPoint(x: 0.5, y: 0.5)
-        layer.endPoint = CGPoint(x: 1.0, y: 1.0)
-        layer.colors = [Self.white, Self.midWhite, Self.clear]
-        layer.locations = [0.0, 0.55, 1.0]
-        layer.frame = rect.insetBy(dx: -Self.haloPadding, dy: -Self.haloPadding)
-        layer.opacity = 0
-        layer.isHidden = true
-        addSublayer(layer)
-        return Entry(syllableIndex: syllableIndex, layer: layer)
+  func install(_ renders: [LyricsGlyphRender], syllables: [LyricsSyllableTiming],
+               groups: [[Int]], scale screenScale: CGFloat, dark: Bool = true) {
+    clear()
+    self.dark = dark
+    lineHeight = renders.map { $0.rect.height }.max() ?? 0
+    var groupIndexBySyllable = [Int: Int]()
+    var runtimes = [MotionGroupRuntime]()
+    for group in groups {
+      let valid = group.filter { $0 >= 0 && $0 < syllables.count }
+      guard let first = valid.first, let last = valid.last else { continue }
+      let duration = max(syllables[last].end - syllables[first].start, 0)
+      for index in valid {
+        groupIndexBySyllable[index] = runtimes.count
       }
+      runtimes.append(MotionGroupRuntime(
+        syllableIndices: valid,
+        duration: duration
+      ))
     }
-    CATransaction.commit()
-  }
-
-  func apply(intensities: [CGFloat]) {
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for entry in entries {
-      let value = entry.syllableIndex < intensities.count ? intensities[entry.syllableIndex] : 0
-      if value <= 0.005 {
-        entry.layer.isHidden = true
-        entry.layer.opacity = 0
+    for render in renders {
+      let runtimeIndex: Int
+      if let existing = groupIndexBySyllable[render.index] {
+        runtimeIndex = existing
       } else {
-        entry.layer.isHidden = false
-        // Cap opacity so the glow stays a crisp luminance around the glyph strokes.
-        entry.layer.opacity = Float(min(max(value, 0), 1) * 0.72)
+        runtimes.append(MotionGroupRuntime(
+          syllableIndices: [render.index],
+          duration: render.duration
+        ))
+        runtimeIndex = runtimes.count - 1
+        groupIndexBySyllable[render.index] = runtimeIndex
+      }
+      let runtime = runtimes[runtimeIndex]
+      let position = runtime.syllableIndices.firstIndex(of: render.index) ?? 0
+      let container = CALayer()
+      container.frame = render.rect
+      container.anchorPoint = CGPoint(x: 0.5, y: 0)
+      container.position = CGPoint(x: render.rect.midX, y: render.rect.minY)
+      container.masksToBounds = false
+      // Broad drop shadow belongs to the whole glyph stack and is drawn
+      // behind the halo; putting it on the dim layer would grey out the
+      // white bloom that sits underneath.
+      container.shadowColor = NSColor.black.cgColor
+      container.shadowOpacity = dark ? DesktopLyricsInk.broadShadowAlpha : 0
+      container.shadowRadius = DesktopLyricsInk.broadShadowBlur
+      container.shadowOffset = CGSize(width: 0, height: -1)
+
+      let bright = CALayer()
+      bright.frame = CGRect(
+        x: -render.pad,
+        y: -render.pad,
+        width: render.imageSize.width,
+        height: render.imageSize.height
+      )
+      // Keep the halo inside the sung layer so unsung strokes remain dim.
+      let glow = CALayer()
+      glow.frame = bright.bounds
+      glow.contents = render.glowImage
+      glow.contentsGravity = .resize
+      glow.magnificationFilter = .linear
+      glow.contentsScale = screenScale
+      glow.opacity = 0
+      glow.isHidden = true
+
+      // The dim glyph travels with the bright one. Without it the static
+      // whole-line dim image stays behind and the lifted white glyph reads
+      // as a double image instead of a clean highlight.
+      let dim = CALayer()
+      dim.frame = bright.frame
+      dim.contents = render.dimImage
+      dim.contentsGravity = .resize
+      dim.magnificationFilter = .linear
+      dim.contentsScale = screenScale
+
+      bright.contents = render.brightImage
+      bright.contentsGravity = .resize
+      bright.magnificationFilter = .linear
+      bright.contentsScale = screenScale
+      bright.isHidden = true
+
+      let mask = CAGradientLayer()
+      mask.frame = bright.bounds
+      mask.startPoint = CGPoint(x: 0, y: 0.5)
+      mask.endPoint = CGPoint(x: 1, y: 0.5)
+      mask.colors = [Self.whiteColor, Self.whiteColor]
+      mask.locations = [0, 1]
+      bright.mask = mask
+
+      bright.addSublayer(glow)
+      container.addSublayer(dim)
+      container.addSublayer(bright)
+      layer.addSublayer(container)
+      let bundle = SyllableLayerBundle(
+        container: container,
+        glow: glow,
+        bright: bright,
+        mask: mask,
+        glyphWidth: render.glyphWidth,
+        imageWidth: render.imageSize.width,
+        pad: render.pad,
+        syllableIndex: render.index,
+        groupRuntimeIndex: runtimeIndex,
+        groupPhase: CGFloat(position) / CGFloat(max(runtime.syllableIndices.count, 1)),
+        groupDuration: runtime.duration
+      )
+      runtimes[runtimeIndex].bundleIndices.append(syllableBundles.count)
+      syllableBundles.append(bundle)
+    }
+    motionGroupRuntimes = runtimes
+  }
+
+  func apply(_ progress: [CGFloat]) {
+    guard lastProgress != progress else { return }
+    lastProgress = progress
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    for runtime in motionGroupRuntimes {
+      // Share the word's envelope across its letters; the small phase delay
+      // makes adjacent clusters overlap instead of pulsing one at a time.
+      var sum: CGFloat = 0
+      var count = 0
+      for syllableIndex in runtime.syllableIndices where syllableIndex < progress.count {
+        sum += progress[syllableIndex]
+        count += 1
+      }
+      let groupProgress = count > 0 ? sum / CGFloat(count) : 0
+      for bundleIndex in runtime.bundleIndices {
+        applyWave(
+          to: &syllableBundles[bundleIndex],
+          groupProgress: groupProgress,
+          progress: progress,
+          lineHeight: lineHeight
+        )
       }
     }
     CATransaction.commit()
   }
 
-  func reset() {
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    for entry in entries {
-      entry.layer.isHidden = true
-      entry.layer.opacity = 0
+  private func applyWave(
+    to bundle: inout SyllableLayerBundle,
+    groupProgress: CGFloat,
+    progress: [CGFloat],
+    lineHeight: CGFloat
+  ) {
+    let value = bundle.syllableIndex < progress.count
+      ? progress[bundle.syllableIndex] : 0
+    let delay = 0.22 * min(1, max(0, bundle.groupPhase))
+    let motionProgress = min(
+      1,
+      max(0, (groupProgress - delay) / max(0.001, 1 - delay))
+    )
+    let wave = LyricsEmphasis.wave(
+      progress: motionProgress,
+      duration: bundle.groupDuration,
+      lineHeight: lineHeight
+    )
+    if bundle.lastScale != wave.scale || bundle.lastLift != wave.lift {
+      bundle.lastScale = wave.scale
+      bundle.lastLift = wave.lift
+      bundle.container.transform = CATransform3DConcat(
+        CATransform3DMakeScale(wave.scale, wave.scale, 1),
+        CATransform3DMakeTranslation(0, wave.lift, 0)
+      )
     }
-    CATransaction.commit()
+    let brightHidden = value <= 0.0001
+    if bundle.bright.isHidden != brightHidden {
+      bundle.bright.isHidden = brightHidden
+    }
+    // LyricsX multiplies the halo by the local reveal progress, so the
+    // glow enters with the glyph instead of pre-lighting unsung text.
+    let emphasis = LyricsEmphasis.value(
+      progress: motionProgress,
+      duration: bundle.groupDuration
+    ) * LyricsEmphasis.smoother(min(1, value * 1.4))
+    let bloom: Float = dark ? Float(min(1, emphasis) * 0.35) : 0
+    if bundle.glow.opacity != bloom {
+      bundle.glow.opacity = bloom
+    }
+    let glowHidden = bloom <= 0.001
+    if bundle.glow.isHidden != glowHidden {
+      bundle.glow.isHidden = glowHidden
+    }
+    guard !brightHidden else { return }
+    if value >= 0.999 {
+      guard !bundle.maskIsFull else { return }
+      bundle.maskIsFull = true
+      bundle.mask.colors = [Self.whiteColor, Self.whiteColor]
+      bundle.mask.locations = [0, 1]
+    } else {
+      bundle.maskIsFull = false
+      let filled = max(0.5, bundle.glyphWidth * value)
+      // LyricsX feathers only the 3 pt at the reveal edge. A gradient that
+      // fades from the boundary to the image's right edge would light the
+      // whole character at once and read as "white letters appearing".
+      let feather: CGFloat = 3
+      let edge = bundle.pad + filled
+      let start = min(1, edge / bundle.imageWidth)
+      let end = min(1, (edge + feather) / bundle.imageWidth)
+      bundle.mask.colors = [
+        Self.whiteColor, Self.whiteColor, Self.clearColor, Self.clearColor,
+      ]
+      bundle.mask.locations = [
+        0, NSNumber(value: Float(start)), NSNumber(value: Float(end)), 1,
+      ]
+    }
   }
+
+  private final class SyllableLayerBundle {
+    let container: CALayer
+    let glow: CALayer
+    let bright: CALayer
+    let mask: CAGradientLayer
+    let glyphWidth: CGFloat
+    let imageWidth: CGFloat
+    let pad: CGFloat
+    let syllableIndex: Int
+    let groupRuntimeIndex: Int
+    let groupPhase: CGFloat
+    let groupDuration: TimeInterval
+    // Last presentation state, so ticks where nothing moves skip Core
+    // Animation entirely instead of re-setting identical values at 60 Hz.
+    var lastScale: CGFloat?
+    var lastLift: CGFloat?
+    var maskIsFull = false
+
+    init(
+      container: CALayer,
+      glow: CALayer,
+      bright: CALayer,
+      mask: CAGradientLayer,
+      glyphWidth: CGFloat,
+      imageWidth: CGFloat,
+      pad: CGFloat,
+      syllableIndex: Int,
+      groupRuntimeIndex: Int,
+      groupPhase: CGFloat,
+      groupDuration: TimeInterval
+    ) {
+      self.container = container
+      self.glow = glow
+      self.bright = bright
+      self.mask = mask
+      self.glyphWidth = glyphWidth
+      self.imageWidth = imageWidth
+      self.pad = pad
+      self.syllableIndex = syllableIndex
+      self.groupRuntimeIndex = groupRuntimeIndex
+      self.groupPhase = groupPhase
+      self.groupDuration = groupDuration
+    }
+  }
+
+  /// One spoken word: its syllables are averaged into a single envelope, and
+  /// each member bundle reuses that average instead of recomputing it.
+  private final class MotionGroupRuntime {
+    let syllableIndices: [Int]
+    let duration: TimeInterval
+    var bundleIndices: [Int] = []
+
+    init(syllableIndices: [Int], duration: TimeInterval) {
+      self.syllableIndices = syllableIndices
+      self.duration = duration
+    }
+  }
+
+  private static let whiteColor = CGColor(gray: 1, alpha: 1)
+  private static let clearColor = CGColor(gray: 1, alpha: 0)
 }

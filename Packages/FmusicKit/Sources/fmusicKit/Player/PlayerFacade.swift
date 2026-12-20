@@ -69,7 +69,7 @@ public struct PlayContext {
   }
 
   func getActivePlayable() -> AbstractPlayable? {
-    guard !playables.isEmpty, index < playables.count else { return nil }
+    guard playables.indices.contains(index) else { return nil }
     return playables[index]
   }
 
@@ -77,6 +77,7 @@ public struct PlayContext {
     guard !isKeepIndexDuringShuffle else { return self }
     return PlayContext(
       name: name,
+      type: type,
       index: (playables.count < 2) ? 0 : Int.random(in: 0 ... playables.count - 1),
       playables: playables
     )
@@ -92,6 +93,8 @@ public struct PlayContext {
     maxCount: Int
   )
     -> (range: Range<Int>, index: Int) {
+    guard count > 0, maxCount > 0 else { return (0 ..< 0, 0) }
+    let index = min(max(0, index), count - 1)
     guard count > maxCount else { return (0 ..< count, index) }
     let start = min(max(0, index - maxCount / 2), count - maxCount)
     return (start ..< start + maxCount, index - start)
@@ -151,6 +154,7 @@ public protocol PlayerFacade: AnyObject {
   func removePlayable(at: PlayerIndex)
   func movePlayable(from: PlayerIndex, to: PlayerIndex)
   func clearUserQueue()
+  func clearUpcoming()
   func clearContextQueue()
   func clearQueues()
 
@@ -506,14 +510,22 @@ class PlayerFacadeImpl: PlayerFacade {
 
   func removePlayable(at: PlayerIndex) {
     queueHandler.removePlayable(at: at)
+    musicPlayer.notifyPlaylistUpdated()
   }
 
   func movePlayable(from: PlayerIndex, to: PlayerIndex) {
     queueHandler.movePlayable(from: from, to: to)
+    musicPlayer.notifyPlaylistUpdated()
+  }
+
+  func clearUpcoming() {
+    queueHandler.clearUpcoming()
+    musicPlayer.notifyPlaylistUpdated()
   }
 
   func clearUserQueue() {
     queueHandler.clearUserQueue()
+    musicPlayer.notifyPlaylistUpdated()
   }
 
   func clearContextQueue() {
@@ -525,6 +537,7 @@ class PlayerFacadeImpl: PlayerFacade {
       }
     }
     queueHandler.clearContextQueue()
+    musicPlayer.notifyPlaylistUpdated()
   }
 
   func clearQueues() {
@@ -536,7 +549,7 @@ class PlayerFacadeImpl: PlayerFacade {
     case .podcast:
       break
     }
-    musicPlayer.notifyPlayerStopped()
+    musicPlayer.notifyPlaylistUpdated()
   }
 
   func play() {
@@ -544,6 +557,7 @@ class PlayerFacadeImpl: PlayerFacade {
   }
 
   func play(context: PlayContext) {
+    guard context.getActivePlayable() != nil else { return }
     setPlayerModeForContextPlay(context.type)
     if playerMode == .music, playerStatus.isShuffle {
       playerStatus.setShuffle(false)
@@ -559,8 +573,8 @@ class PlayerFacadeImpl: PlayerFacade {
   }
 
   func playShuffled(context: PlayContext) {
+    guard !context.playables.isEmpty, !context.isKeepIndexDuringShuffle || context.getActivePlayable() != nil else { return }
     setPlayerModeForContextPlay(context.type)
-    guard !context.playables.isEmpty else { return }
     if playerStatus.isShuffle { playerStatus.setShuffle(false) }
     let shuffleContext = context.getWithShuffledIndex()
     musicPlayer.play(context: shuffleContext)

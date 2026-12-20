@@ -32,9 +32,24 @@ public protocol AudioPlayerDelegate: AnyObject {
   /// - note: Probably a good time to recreate the player when this occurs
   func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError)
 
-  /// Tells the delegate when cancel occurs, usually due to a stop or play (new source)
+  func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError, entry: UUID?)
+
+  /// A pending entry failed before contributing any audio to the renderer.
+  func audioPlayerPreloadFailed(player: AudioPlayer, entry: AudioEntryId)
+
+  /// Pending entries were removed by a stop, seek or source change.
   func audioPlayerDidCancel(player: AudioPlayer, queuedItems: [AudioEntryId])
 
   /// Tells the delegate when a metadata read occurred from the stream.
   func audioPlayerDidReadMetadata(player: AudioPlayer, metadata: [String: String])
+}
+
+public extension AudioPlayerDelegate {
+  func audioPlayerUnexpectedError(player: AudioPlayer, error: AudioPlayerError, entry: UUID?) {
+    audioPlayerUnexpectedError(player: player, error: error)
+  }
+
+  func audioPlayerPreloadFailed(player: AudioPlayer, entry: AudioEntryId) {
+    audioPlayerDidCancel(player: player, queuedItems: [entry])
+  }
 }

@@ -32,14 +32,13 @@ class SettingsPageViewController: NSViewController {
   private var wrappingLabels: [(label: NSTextField, horizontalInsets: CGFloat)] = []
 
   private let horizontalInset: CGFloat = 48
-  private let topInset: CGFloat = 16
   private let bottomInset: CGFloat = 32
 
-  private let pageTitleText: String
+  private var searchTargets = [String: NSView]()
 
   init(title: String) {
-    pageTitleText = title
     super.init(nibName: nil, bundle: nil)
+    self.title = title
   }
 
   required init?(coder: NSCoder) {
@@ -53,6 +52,7 @@ class SettingsPageViewController: NSViewController {
 
     scrollView.translatesAutoresizingMaskIntoConstraints = false
     scrollView.hasVerticalScroller = true
+    scrollView.automaticallyAdjustsContentInsets = false
     scrollView.autohidesScrollers = true
     scrollView.scrollerStyle = .overlay
     scrollView.drawsBackground = false
@@ -81,7 +81,6 @@ class SettingsPageViewController: NSViewController {
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    addPageTitle()
     buildForm()
     finishForm()
   }
@@ -103,6 +102,26 @@ class SettingsPageViewController: NSViewController {
   /// Subclasses build their form sections here.
   func buildForm() {}
 
+  func showSettingsError(_ title: String, message: String) {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = title
+    alert.informativeText = message
+    alert.addButton(withTitle: L10n.tr("OK"))
+    if let window = view.window, window.attachedSheet == nil {
+      alert.beginSheetModal(for: window)
+    } else {
+      alert.runModal()
+    }
+  }
+
+  func openSettingsFolder(_ url: URL) {
+    guard NSWorkspace.shared.open(url) else {
+      showSettingsError("无法打开文件夹", message: "请检查文件夹是否存在，以及当前用户是否有访问权限。\n" + url.path)
+      return
+    }
+  }
+
   /// Rebuilds the whole page in place.
   ///
   /// Used when the data the page shows changed outside of the controls (for example the
@@ -115,9 +134,9 @@ class SettingsPageViewController: NSViewController {
       subview.removeFromSuperview()
     }
     wrappingLabels.removeAll()
+    searchTargets.removeAll()
     lastAnchor = documentView.topAnchor
 
-    addPageTitle()
     buildForm()
     finishForm()
 
@@ -125,13 +144,21 @@ class SettingsPageViewController: NSViewController {
     view.needsLayout = true
   }
 
-  // MARK: - Page title
-
-  private func addPageTitle() {
-    let titleLabel = NSTextField(labelWithString: pageTitleText)
-    titleLabel.font = MacTheme.largeTitleFont
-    titleLabel.textColor = .labelColor
-    append(titleLabel, topSpacing: topInset)
+  /// Scroll to the actual control without changing its value or giving a destructive button focus.
+  func reveal(_ title: String) {
+    Task { @MainActor [weak self] in
+      guard let self, let target = searchTargets[title] else { return }
+      view.superview?.layoutSubtreeIfNeeded()
+      let rect = target.convert(target.bounds, to: documentView)
+      documentView.scrollToVisible(rect.insetBy(dx: 0, dy: -16))
+      guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+      target.wantsLayer = true
+      let pulse = CABasicAnimation(keyPath: "backgroundColor")
+      pulse.fromValue = MacTheme.accentColor.withAlphaComponent(0.2).cgColor
+      pulse.toValue = NSColor.clear.cgColor
+      pulse.duration = 1.1
+      target.layer?.add(pulse, forKey: "settingsSearchHit")
+    }
   }
 
   // MARK: - Layout primitives
@@ -176,10 +203,16 @@ class SettingsPageViewController: NSViewController {
   /// Appends a grouped card with the given rows plus optional header and footer text.
   /// Headers, footers and row labels share the same 16 pt horizontal guideline.
   func addSection(header: String? = nil, footer: String? = nil, rows: [NSView]) {
+    let spacing: CGFloat = documentView.subviews.isEmpty ? 10 : 20
     if let header {
-      appendIndented(makeGroupHeaderLabel(header), topSpacing: 22)
+      let label = makeGroupHeaderLabel(header)
+      searchTargets[header] = label
+      appendIndented(label, topSpacing: spacing)
     }
-    append(makeCard(rows: rows), topSpacing: header == nil ? 20 : 8)
+    for case let row as SettingsRowView in rows where !row.settingTitle.isEmpty {
+      searchTargets[row.settingTitle] = row
+    }
+    append(makeCard(rows: rows), topSpacing: header == nil ? spacing : 8)
     if let footer {
       appendIndented(makeFooterLabel(footer), topSpacing: 7)
     }
@@ -292,6 +325,14 @@ class SettingsPageViewController: NSViewController {
 
   // MARK: - Row factories
 
+  func actionRow(_ title: String, subtitle: String? = nil, button: String,
+                 destructive: Bool = false, handler: @escaping () -> Void) -> NSView {
+    let action = SettingsButton(title: button, handler: handler)
+    action.hasDestructiveAction = destructive
+    action.setAccessibilityLabel(title)
+    return makeRow(title: title, subtitle: subtitle, control: action)
+  }
+
   func makeRow(title: String, control: NSView) -> NSView {
     SettingsRowView(title: title, control: control)
   }
@@ -377,7 +418,12 @@ class SettingsPageViewController: NSViewController {
   }
 
   func makeValueRow(title: String, value: String) -> NSView {
+    SettingsRowView(title: title, control: makeValueLabel(value))
+  }
+
+  func makeValueLabel(_ value: String) -> NSTextField {
     let valueLabel = NSTextField(labelWithString: value)
+    valueLabel.toolTip = value
     valueLabel.font = MacTheme.bodyFont
     valueLabel.textColor = .secondaryLabelColor
     valueLabel.alignment = .right
@@ -385,7 +431,7 @@ class SettingsPageViewController: NSViewController {
     valueLabel.isSelectable = true
     valueLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     valueLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    return SettingsRowView(title: title, control: valueLabel)
+    return valueLabel
   }
 
   /// A card row that only shows text (empty states, notes).
@@ -413,9 +459,48 @@ class SettingsPageViewController: NSViewController {
     appendIndented(makeFooterLabel(text), topSpacing: 8)
   }
 
+  func addActions(_ buttons: [SettingsButton]) {
+    let stack = NSStackView(views: buttons)
+    stack.orientation = .horizontal
+    stack.alignment = .centerY
+    stack.spacing = 10
+    for button in buttons { searchTargets[button.title] = button }
+    append(stack, topSpacing: 14, fillWidth: false)
+  }
+
   /// Appends a standalone rounded push button (leading aligned, intrinsic width).
   func addButton(title: String, isEnabled: Bool = true, handler: @escaping () -> Void) {
     let button = SettingsButton(title: title, isEnabled: isEnabled, handler: handler)
+    searchTargets[title] = button
     append(button, topSpacing: 14, fillWidth: false)
+  }
+}
+
+/// Keep at most one statistics query in flight. Never retain a hidden page via a timer.
+@MainActor
+class StatisticsSettingsPage: SettingsPageViewController {
+  private var polling: Task<Void, Never>?
+
+  override func viewWillAppear() {
+    super.viewWillAppear()
+    polling?.cancel()
+    polling = Task { [weak self] in
+      while !Task.isCancelled, self != nil {
+        await self?.readStatistics()
+        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+      }
+    }
+  }
+
+  override func viewWillDisappear() {
+    polling?.cancel()
+    polling = nil
+    super.viewWillDisappear()
+  }
+
+  func readStatistics() async {}
+
+  func updateValue(_ label: NSTextField, _ value: String) {
+    if label.stringValue != value { label.stringValue = value }
   }
 }

@@ -55,7 +55,13 @@ public enum ArtworkImageEncoder {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
       return false
     }
-    return CGImageSourceGetCount(source) > 0
+    guard CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete else { return false }
+    // A valid header alone does not establish that a truncated image can be displayed.
+    let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                   kCGImageSourceThumbnailMaxPixelSize: 16,
+                   kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options) != nil
+      && CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete
   }
 
   /// Reads the oriented pixel dimensions without decoding the full bitmap.

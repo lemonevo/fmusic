@@ -66,7 +66,7 @@ public class PlayQueueHandler {
 
   func getPrevQueueItem(at: Int) -> AbstractPlayable? {
     let count = prevQueueCount
-    guard count > 0, at < count else { return nil }
+    guard at >= 0, at < count else { return nil }
     return activeQueue.getPlayable(at: at)
   }
 
@@ -89,7 +89,7 @@ public class PlayQueueHandler {
     var userQueue = 0
     if isUserQueueVisible {
       if isUserQueuePlaying {
-        userQueue = userQueuePlaylist.songCount - 1
+        userQueue = max(0, userQueuePlaylist.songCount - 1)
       } else {
         userQueue = userQueuePlaylist.songCount
       }
@@ -98,7 +98,7 @@ public class PlayQueueHandler {
   }
 
   func getUserQueueItem(at: Int) -> AbstractPlayable? {
-    if isUserQueueVisible {
+    if at >= 0, at < userQueueCount {
       if isUserQueuePlaying {
         return userQueuePlaylist.getPlayable(at: at + 1)
       } else {
@@ -147,7 +147,7 @@ public class PlayQueueHandler {
 
   func getNextQueueItem(at: Int) -> AbstractPlayable? {
     let count = nextQueueCount
-    if count > 0, at < count {
+    if at >= 0, at < count {
       return activeQueue.getPlayable(at: at + currentIndex + 1)
     } else {
       return nil
@@ -231,6 +231,35 @@ public class PlayQueueHandler {
     playerQueues.clearActiveQueue()
   }
 
+  func clearUpcoming() {
+    let active = activeQueue
+    let alternate = playerQueues.inactiveQueue
+    let start = max(0, currentIndex + 1)
+    if start < active.songCount {
+      if active !== alternate {
+        // Keep the same multiplicity in shuffle and normal order, including repeated songs.
+        let kept = active.managedObject.items.prefix(start).map { $0.playable.objectID }
+        var counts = Dictionary(kept.map { ($0, 1) }, uniquingKeysWith: +)
+        var discard = IndexSet()
+        for (index, item) in alternate.managedObject.items.enumerated() {
+          let id = item.playable.objectID
+          if counts[id, default: 0] > 0 {
+            counts[id, default: 0] -= 1
+          } else {
+            discard.insert(index)
+          }
+        }
+        alternate.removeQueueItems(at: discard)
+      }
+      active.removeQueueItems(at: IndexSet(integersIn: start..<active.songCount))
+    }
+    let userStart = isUserQueuePlaying ? 1 : 0
+    if isUserQueueVisible, userStart < userQueuePlaylist.songCount {
+      userQueuePlaylist.removeQueueItems(at: IndexSet(integersIn: userStart..<userQueuePlaylist.songCount))
+    }
+    active.saveQueueChanges()
+  }
+
   func clearContextQueue() {
     playerQueues.setContextName("")
     playerQueues.clearContextQueue()
@@ -288,6 +317,7 @@ public class PlayQueueHandler {
   }
 
   func removePlayable(at: PlayerIndex) {
+    guard getPlayable(at: at) != nil else { return }
     switch at.queueType {
     case .user:
       if isUserQueuePlaying {
@@ -311,11 +341,7 @@ public class PlayQueueHandler {
     let nextQueueOffsetIsUserQueuePlaying = isUserQueuePlaying ? 0 : 1
     let offsetToNext = prevQueueCount + nextQueueOffsetIsUserQueuePlaying
 
-    guard from.index >= 0, to.index >= 0 else { return }
-
-    if from.queueType == .prev { guard from.index < prevQueueCount else { return } }
-    if from.queueType == .user { guard from.index < userQueueCount else { return } }
-    if from.queueType == .next { guard from.index < nextQueueCount else { return } }
+    guard to.index >= 0, let source = getPlayable(at: from) else { return }
 
     if to.queueType == .prev { guard to.index <= prevQueueCount else { return } }
     if to.queueType == .user { guard to.index <= userQueueCount else { return } }
@@ -357,13 +383,13 @@ public class PlayQueueHandler {
 
       // User ==> Next
     } else if from.queueType == .user, to.queueType == .next {
-      playerQueues.appendContextQueue(playables: [getUserQueueItem(at: from.index)!])
+      playerQueues.appendContextQueue(playables: [source])
       let fromIndex = activeQueue.songCount - 1
       moveContextItem(fromIndex: fromIndex, to: offsetToNext + to.index)
       removeItemFromUserQueue(at: from.index + userQueueOffsetIsUserQueuePlaying)
       // User ==> Prev
     } else if from.queueType == .user, to.queueType == .prev {
-      playerQueues.appendContextQueue(playables: [getUserQueueItem(at: from.index)!])
+      playerQueues.appendContextQueue(playables: [source])
       let fromIndex = activeQueue.songCount - 1
       moveContextItem(fromIndex: fromIndex, to: to.index)
       if isUserQueuePlaying {
@@ -373,7 +399,7 @@ public class PlayQueueHandler {
 
       // Prev ==> User
     } else if from.queueType == .prev, to.queueType == .user {
-      playerQueues.appendUserQueue(playables: [getPrevQueueItem(at: from.index)!])
+      playerQueues.appendUserQueue(playables: [source])
       moveUserQueueItem(
         fromIndex: userQueuePlaylist.songCount - 1,
         to: to.index + userQueueOffsetIsUserQueuePlaying
@@ -381,7 +407,7 @@ public class PlayQueueHandler {
       removeItemFromActiveQueue(at: from.index)
       // Next ==> User
     } else if from.queueType == .next, to.queueType == .user {
-      playerQueues.appendUserQueue(playables: [getNextQueueItem(at: from.index)!])
+      playerQueues.appendUserQueue(playables: [source])
       moveUserQueueItem(
         fromIndex: userQueuePlaylist.songCount - 1,
         to: to.index + userQueueOffsetIsUserQueuePlaying
@@ -437,15 +463,18 @@ public class PlayQueueHandler {
   }
 
   private func removeItemFromActiveQueue(at index: Int) {
-    guard index < activeQueue.songCount else { return }
-    let playableToRemove = activeQueue.getPlayable(at: index)!
+    guard index >= 0, index < activeQueue.songCount,
+          let playableToRemove = activeQueue.getPlayable(at: index) else { return }
     if index < currentIndex {
       setCurrentIndex(currentIndex - 1)
     } else if isUserQueuePlaying, index == currentIndex {
       setCurrentIndex(currentIndex - 1)
     }
     activeQueue.remove(at: index)
-    playerQueues.inactiveQueue.remove(firstOccurrenceOfPlayable: playableToRemove)
+    // Podcasts share one playlist for both orderings.
+    if activeQueue !== playerQueues.inactiveQueue {
+      playerQueues.inactiveQueue.remove(firstOccurrenceOfPlayable: playableToRemove)
+    }
   }
 
   private func moveContextItem(fromIndex: Int, to: Int) {

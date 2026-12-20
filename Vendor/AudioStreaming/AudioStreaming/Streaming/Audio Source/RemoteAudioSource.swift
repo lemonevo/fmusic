@@ -29,6 +29,7 @@ public class RemoteAudioSource: AudioStreamSource {
     return parsedHeader.fileLength
   }
 
+  var capture: StreamFileCapture?
   private let url: URL
   private let httpMethod: String?
   private let httpBody: Data?
@@ -44,7 +45,10 @@ public class RemoteAudioSource: AudioStreamSource {
 
   /// Chunks that arrive after `close()` belong to a request that has already been replaced
   /// and must not reach the parser, otherwise stale audio is mixed into the new position.
-  private let generationLock = NSLock()
+  private let generationLock = NSRecursiveLock()
+  private var retryCount = 0
+  private var pendingRetry: UInt64?
+  private var waitingForNetwork = false
   private var streamGeneration: UInt64 = 0
 
   var metadataStreamProcessor: MetadataStreamSource
@@ -64,15 +68,12 @@ public class RemoteAudioSource: AudioStreamSource {
   public let underlyingQueue: DispatchQueue
   let streamOperationQueue: OperationQueue
   let netStatusService: NetStatusProvider
-  var waitingForNetwork = false
-  let retrierTimeout: Retrier
 
   init(
     networking: NetworkingClient,
     metadataStreamSource: MetadataStreamSource,
     icycastHeadersProcessor: IcycastHeadersProcessor,
     netStatusProvider: NetStatusProvider,
-    retrier: Retrier,
     url: URL,
     httpMethod: String?,
     httpBody: Data?,
@@ -96,8 +97,7 @@ public class RemoteAudioSource: AudioStreamSource {
     streamOperationQueue.maxConcurrentOperationCount = 1
     streamOperationQueue.isSuspended = true
     streamOperationQueue.name = "remote.audio.source.data.stream.queue"
-    self.retrierTimeout = retrier
-    self.mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient)
+    self.mp4Restructure = RemoteMp4Restructure(url: url, networking: networkingClient, lock: generationLock)
     startNetworkService()
   }
 
@@ -113,13 +113,11 @@ public class RemoteAudioSource: AudioStreamSource {
     let metadataProcessor = MetadataStreamProcessor(parser: metadataParser.eraseToAnyParser())
     let netStatusProvider = NetStatusService(network: NWPathMonitor())
     let icyheaderProcessor = IcycastHeadersProcessor()
-    let retrierTimeout = Retrier(interval: .seconds(1), maxInterval: 5, underlyingQueue: nil)
     self.init(
       networking: networking,
       metadataStreamSource: metadataProcessor,
       icycastHeadersProcessor: icyheaderProcessor,
       netStatusProvider: netStatusProvider,
-      retrier: retrierTimeout,
       url: url,
       httpMethod: httpMethod,
       httpBody: httpBody,
@@ -159,16 +157,17 @@ public class RemoteAudioSource: AudioStreamSource {
 
   public func close() {
     generationLock.lock()
+    defer { generationLock.unlock() }
     streamGeneration &+= 1
-    generationLock.unlock()
-    retrierTimeout.cancel()
+    pendingRetry = nil
+    waitingForNetwork = false
     streamOperationQueue.isSuspended = false
     streamOperationQueue.cancelAllOperations()
     if let streamTask = streamRequest {
       streamTask.cancel()
-      networkingClient.remove(task: streamTask)
     }
     streamRequest = nil
+    mp4Restructure.clear()
   }
 
   private func currentGeneration() -> UInt64 {
@@ -178,6 +177,13 @@ public class RemoteAudioSource: AudioStreamSource {
   }
 
   public func seek(at offset: Int) {
+    generationLock.lock()
+    defer { generationLock.unlock() }
+    retryCount = 0
+    open(at: offset)
+  }
+
+  private func open(at offset: Int) {
     close()
 
     relativePosition = 0
@@ -200,8 +206,6 @@ public class RemoteAudioSource: AudioStreamSource {
       length
     )
 
-    mp4Restructure.clear()
-    retrierTimeout.cancel()
     metadataStreamProcessor.reset()
     icycastHeadersProcessor.reset()
     shouldTryParsingIcycastHeaders = false
@@ -223,10 +227,39 @@ public class RemoteAudioSource: AudioStreamSource {
     netStatusService.start { [weak self] connection in
       guard let self = self else { return }
       guard connection.isConnected else { return }
-      if waitingForNetwork {
-        seek(at: supportsSeek ? position : 0)
-        waitingForNetwork = false
+      generationLock.lock()
+      defer { generationLock.unlock() }
+      if waitingForNetwork, let pendingRetry { retry(generation: pendingRetry) }
+    }
+  }
+
+  private func retry(generation: UInt64, offlineChecks: Int = 0) {
+    generationLock.lock()
+    defer { generationLock.unlock() }
+    guard generation == streamGeneration, pendingRetry == generation else { return }
+    // Do not spend the request retry budget while the machine is offline.
+    // Path changes wake this immediately. The timer also covers missed callbacks.
+    if !netStatusService.isConnected, offlineChecks < 60 {
+      waitingForNetwork = true
+      networkingClient.networkQueue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+        self?.retry(generation: generation, offlineChecks: offlineChecks + 1)
       }
+      return
+    }
+    pendingRetry = nil
+    waitingForNetwork = false
+    // Drain accepted chunks before calculating the restart offset. A parser may
+    // still be waiting for room in the playback buffer when the request fails.
+    addCompletionOperation { [weak self] in
+      guard let self else { return }
+      generationLock.lock()
+      defer { generationLock.unlock() }
+      guard generation == streamGeneration else { return }
+      guard supportsSeek || position == 0 else {
+        delegate?.errorOccurred(source: self, error: URLError(.networkConnectionLost))
+        return
+      }
+      open(at: position)
     }
   }
 
@@ -252,12 +285,21 @@ public class RemoteAudioSource: AudioStreamSource {
 
   private func doPerfomOpen(seek seekOffset: Int) {
     let urlRequest = buildUrlRequest(with: url, seekIfNeeded: seekOffset)
-    streamRequest = networkingClient.stream(request: urlRequest)
-      .responseStream { [weak self] event in
-        guard let self = self else { return }
-        handleResponse(event: event)
+    let generation = currentGeneration()
+    let task = networkingClient.stream(request: urlRequest)
+    streamRequest = task
+    task.responseStream { [weak self] event in
+      guard let self else { return }
+      generationLock.lock()
+      defer { generationLock.unlock() }
+      guard generation == streamGeneration else { return }
+      guard pendingRetry == nil else { return }
+      if case let .response(response) = event {
+        guard accept(response, offset: seekOffset) else { return }
+        capture?.begin(response, at: seekOffset)
       }
-      .resume()
+      handleResponse(event: event)
+    }.resume()
 
     metadataStreamProcessor.delegate = self
   }
@@ -265,27 +307,67 @@ public class RemoteAudioSource: AudioStreamSource {
   private func initialRequest(completion: @escaping () -> ()) {
     let urlRequest = fetchUrlForPartialContent(with: url)
     let task: NetworkDataStream = networkingClient.stream(request: urlRequest)
-    task.responseStream { [weak self] event in
+    let generation = currentGeneration()
+    streamRequest = task
+    task.responseStream { [weak self, weak task] event in
+      guard let self, let task else { return }
+      generationLock.lock()
+      defer { generationLock.unlock() }
+      guard generation == streamGeneration, pendingRetry == nil, task === streamRequest else { return }
       switch event {
-      case let .response(urlResponse):
-        self?.parseResponseHeader(response: urlResponse)
+      case let .response(response):
         task.cancel()
+        streamRequest = nil
+        guard accept(response, offset: 0) else { return }
+        parseResponseHeader(response: response)
         completion()
-      default:
-        break
+      case let .stream(.failure(error)):
+        handleFailedStreamEvent(error: error)
+      case .complete:
+        delegate?.errorOccurred(source: self, error: NetworkError.missingData)
+      default: break
       }
     }.resume()
   }
 
+  private func accept(_ response: HTTPURLResponse?, offset: Int) -> Bool {
+    guard let response else {
+      close()
+      delegate?.errorOccurred(source: self, error: NetworkError.missingData)
+      return false
+    }
+    let code = response.statusCode
+    if (200..<300).contains(code), offset == 0 { return true }
+    if code == 206, let range = response.value(forHTTPHeaderField: "Content-Range"),
+       range.lowercased().hasPrefix("bytes \(offset)-") { return true }
+    // Never append an entire file to an existing decoder when Range was ignored.
+    guard [408, 500, 502, 503, 504].contains(code) else {
+      close()
+      if code == 416, offset > 0, length > 0, offset >= length {
+        delegate?.endOfFileOccurred(source: self)
+      } else {
+        delegate?.errorOccurred(source: self, error: StreamHTTPFailure(status: code))
+      }
+      return false
+    }
+    handleFailedStreamEvent(error: URLError(.badServerResponse))
+    return false
+  }
+
   private func handleMp4Files() {
+    let generation = currentGeneration()
     mp4Restructure.optimizeIfNeeded { [weak self] result in
       guard let self else { return }
+      generationLock.lock()
+      defer { generationLock.unlock() }
+      guard generation == streamGeneration else { return }
       switch result {
       case let .success(value):
         if let value {
           addStreamOperation {
+            guard self.currentGeneration() == generation else { return }
             let audioCount = self.processAudio(data: value.initialData)
-            self.relativePosition += audioCount
+            self.recordBytes(audioCount, generation: generation)
           }
           doPerfomOpen(seek: value.mdatOffset)
         } else {
@@ -305,6 +387,7 @@ public class RemoteAudioSource: AudioStreamSource {
       parseResponseHeader(response: urlResponse)
       streamOperationQueue.isSuspended = false
     case let .stream(.success(response)):
+      if let bytes = response.data { capture?.append(bytes) }
       handleSuccessfulStreamEvent(response: response)
     case let .stream(.failure(error)):
       handleFailedStreamEvent(error: error)
@@ -312,8 +395,10 @@ public class RemoteAudioSource: AudioStreamSource {
       if let error = event.error {
         delegate?.errorOccurred(source: self, error: error)
       } else {
+        capture?.finish()
+        let generation = currentGeneration()
         addCompletionOperation { [weak self] in
-          guard let self = self else { return }
+          guard let self, currentGeneration() == generation else { return }
           delegate?.endOfFileOccurred(source: self)
         }
       }
@@ -339,26 +424,40 @@ public class RemoteAudioSource: AudioStreamSource {
           }
         }
         let audioCount = processAudio(data: extractedAudio)
-        relativePosition += audioCount
+        recordBytes(audioCount, generation: generation)
         return
       }
       let audioCount = processAudio(data: audioData)
-      relativePosition += audioCount
+      recordBytes(audioCount, generation: generation)
     }
   }
 
-  private func handleFailedStreamEvent(error _: Error) {
-    if !netStatusService.isConnected {
-      waitingForNetwork = true
+  private func recordBytes(_ count: Int, generation: UInt64) {
+    generationLock.lock()
+    defer { generationLock.unlock() }
+    if streamGeneration == generation { relativePosition += count }
+  }
+
+  private func handleFailedStreamEvent(error: Error) {
+    let transient: Set<URLError.Code> = [
+      .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+      .dnsLookupFailed, .notConnectedToInternet, .badServerResponse,
+    ]
+    guard let failure = error as? URLError, transient.contains(failure.code),
+          retryCount < 3, position == 0 || supportsSeek else {
+      delegate?.errorOccurred(source: self, error: error)
       return
     }
-    waitingForNetwork = false
-    retryOnError()
+    let delay = 1 << retryCount
+    retryCount += 1
+    let generation = streamGeneration
+    pendingRetry = generation
+    waitingForNetwork = !netStatusService.isConnected
+    networkingClient.networkQueue.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self] in
+      self?.retry(generation: generation)
+    }
   }
 
-  /// Processing audio data, extracting metadata if needed.
-  /// - Parameter data: The audio to be processed
-  /// - Returns: An `Int` value representing the amount of audio data bytes.
   private func processAudio(data: Data) -> Int {
     if metadataStreamProcessor.canProcessMetadata {
       let extractedAudioData = metadataStreamProcessor.processMetadata(data: data)
@@ -378,7 +477,6 @@ public class RemoteAudioSource: AudioStreamSource {
 
     if parsedHeaderOutput == nil {
       shouldTryParsingIcycastHeaders = true
-      checkHTTP(statusCode: httpStatusCode)
       return
     }
 
@@ -395,27 +493,13 @@ public class RemoteAudioSource: AudioStreamSource {
     if let metadataStep = parsedHeaderOutput?.metadataStep {
       metadataStreamProcessor.metadataAvailable(step: metadataStep)
     }
-    checkHTTP(statusCode: httpStatusCode)
-  }
-
-  private func checkHTTP(statusCode: Int) {
-    // check for error
-    if statusCode == 416 { // range not satisfied error
-      if length >= 0 { seekOffset = length }
-      delegate?.endOfFileOccurred(source: self)
-    } else if statusCode >= 300 {
-      delegate?.errorOccurred(
-        source: self,
-        error: NetworkError.serverError
-      )
-    }
   }
 
   private func buildUrlRequest(with url: URL, seekIfNeeded seekOffset: Int) -> URLRequest {
     var urlRequest = URLRequest(url: url)
     urlRequest.networkServiceType = .avStreaming
     urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
-    urlRequest.timeoutInterval = 60
+    urlRequest.timeoutInterval = 12
     urlRequest.httpMethod = httpMethod
     urlRequest.httpBody = httpBody
 
@@ -436,7 +520,7 @@ public class RemoteAudioSource: AudioStreamSource {
     var urlRequest = URLRequest(url: url)
     urlRequest.networkServiceType = .avStreaming
     urlRequest.cachePolicy = .reloadIgnoringLocalCacheData
-    urlRequest.timeoutInterval = 60
+    urlRequest.timeoutInterval = 12
     urlRequest.httpMethod = httpMethod
     urlRequest.httpBody = httpBody
 
@@ -448,13 +532,6 @@ public class RemoteAudioSource: AudioStreamSource {
     urlRequest.addValue("identity", forHTTPHeaderField: "Accept-Encoding")
     urlRequest.addValue("bytes=0-1", forHTTPHeaderField: "Range")
     return urlRequest
-  }
-
-  private func retryOnError() {
-    retrierTimeout.retry { [weak self] in
-      guard let self = self else { return }
-      seek(at: supportsSeek ? position : 0)
-    }
   }
 
   // MARK: - Network Stream Operation Queue
@@ -485,4 +562,88 @@ extension RemoteAudioSource: MetadataStreamSourceDelegate {
     guard case let .success(data) = metadata else { return }
     delegate?.metadataReceived(data: data)
   }
+}
+
+/// Copies an unmodified HTTP media response off the playback thread. The file
+/// belongs to the receiver only after a successful EOF with the expected size.
+public final class StreamFileCapture: @unchecked Sendable {
+  private let writer = DispatchQueue(label: "fmusic.stream.cache", qos: .utility)
+  private let file = FileManager.default.temporaryDirectory.appendingPathComponent("fmusic-" + UUID().uuidString)
+  private let size: Int
+  private let completed: @Sendable (URL) -> Void
+  // Accessed only on writer. Queued writes retain the capture through cancellation.
+  private var output: FileHandle?
+  private var offset = 0
+  private var handedOff = false
+
+  public init(size: Int, completed: @escaping @Sendable (URL) -> Void) {
+    self.size = size
+    self.completed = completed
+  }
+
+  deinit {
+    try? output?.close()
+    if !handedOff { try? FileManager.default.removeItem(at: file) }
+  }
+
+  func begin(_ response: HTTPURLResponse?, at position: Int) {
+    writer.async { [self] in
+      guard !handedOff else { return }
+      do {
+        guard let response, size > 0, position >= 0, position < size,
+              response.mimeType != "text/html",
+              response.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity" == "identity",
+              response.expectedContentLength < 0 || response.expectedContentLength == Int64(size - position),
+              (response.statusCode == 200 && position == 0) ||
+              (response.statusCode == 206 && response.value(forHTTPHeaderField: "Content-Range")?.lowercased()
+                == "bytes \(position)-\(size - 1)/\(size)")
+        else { discard(); return }
+        if position == 0 {
+          discard()
+          guard FileManager.default.createFile(atPath: file.path, contents: nil) else { return }
+          output = try FileHandle(forWritingTo: file)
+        } else {
+          // A seek beyond received bytes would create a hole. Never cache that tail.
+          guard position <= offset, let output else { discard(); return }
+          try output.truncate(atOffset: UInt64(position))
+          try output.seek(toOffset: UInt64(position))
+          offset = position
+        }
+      } catch { discard() }
+    }
+  }
+
+  func append(_ data: Data) {
+    writer.async { [self] in
+      guard let output else { return }
+      guard data.count <= size - offset else { discard(); return }
+      do {
+        try output.write(contentsOf: data)
+        offset += data.count
+      } catch { discard() }
+    }
+  }
+
+  func finish() {
+    writer.async { [self] in
+      guard let output, !handedOff else { return }
+      guard offset == size else { discard(); return }
+      do { try output.close() } catch { discard(); return }
+      self.output = nil
+      handedOff = true
+      completed(file)
+    }
+  }
+
+  private func discard() {
+    try? output?.close()
+    output = nil
+    offset = 0
+    try? FileManager.default.removeItem(at: file)
+  }
+}
+
+public struct StreamHTTPFailure: LocalizedError {
+  public let status: Int
+  public var errorDescription: String? { "HTTP " + String(status) }
 }

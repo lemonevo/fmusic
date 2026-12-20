@@ -686,13 +686,13 @@ final class LyricsSearchViewController: NSViewController, NSTableViewDataSource,
       alert.addButton(withTitle: L10n.tr("Cancel"))
       present(alert) { [weak self] response in
         guard response == .alertFirstButtonReturn else { return }
-        self?.apply(match, to: song)
+        self?.apply(match, to: song, source: result.sourceName)
       }
       return
     }
 
     guard let mismatch else {
-      apply(match, to: song)
+      apply(match, to: song, source: result.sourceName)
       return
     }
 
@@ -704,18 +704,19 @@ final class LyricsSearchViewController: NSViewController, NSTableViewDataSource,
     alert.addButton(withTitle: L10n.tr("Cancel"))
     present(alert) { [weak self] response in
       guard response == .alertFirstButtonReturn else { return }
-      self?.apply(match, to: song)
+      self?.apply(match, to: song, source: result.sourceName)
     }
   }
 
-  private func apply(_ match: OnlineLyricsMatch, to song: Song) {
-    guard OnlineLyricsService.shared.apply(match, to: song) else {
+  private func apply(_ match: OnlineLyricsMatch, to song: Song, source: String) {
+    guard OnlineLyricsService.shared.apply(match, to: song, source: source) else {
       presentSimpleAlert(L10n.tr("Could not load lyrics for this result."))
       return
     }
     let alert = NSAlert()
     alert.messageText = L10n.tr("Lyrics applied")
-    alert.informativeText = Self.targetTitle(for: song)
+    alert.informativeText = Self.targetTitle(for: song) + "\n" +
+      L10n.tr("Automatic matching and library scans will keep your selection.")
     alert.addButton(withTitle: L10n.tr("OK"))
     present(alert) { _ in }
   }
@@ -738,12 +739,13 @@ final class LyricsSearchViewController: NSViewController, NSTableViewDataSource,
     let durationMismatch = result.duration > 0 && song.duration > 0 &&
       abs(result.duration - songDurationMs) > 5_000
 
-    guard artistMismatch || titleMismatch || durationMismatch else { return nil }
+    let versionMismatch = !LyricsRecording.versionsMatch(song.title, result.title)
+    guard artistMismatch || titleMismatch || durationMismatch || versionMismatch else { return nil }
 
     let resultParts = [
       result.title,
       result.artist,
-      result.duration > 0 ? Self.durationText(result.duration) ?? "" : "",
+      result.duration > 0 ? MediaDurationFormatter.text(milliseconds: result.duration) ?? "" : "",
     ]
     .filter { !$0.isEmpty }
     .joined(separator: " · ")
@@ -751,7 +753,7 @@ final class LyricsSearchViewController: NSViewController, NSTableViewDataSource,
     let songParts = [
       song.title,
       song.creatorName,
-      song.duration > 0 ? Self.durationText(songDurationMs) ?? "" : "",
+      song.duration > 0 ? MediaDurationFormatter.text(milliseconds: songDurationMs) ?? "" : "",
     ]
     .filter { !$0.isEmpty }
     .joined(separator: " · ")
@@ -843,7 +845,7 @@ final class LyricsSearchViewController: NSViewController, NSTableViewDataSource,
     case Column.duration:
       return textCell(
         identifier: Column.duration,
-        text: Self.durationText(result.duration) ?? "",
+        text: MediaDurationFormatter.text(milliseconds: result.duration) ?? "",
         font: MacTheme.tabularBodyFont,
         color: MacTheme.secondaryTextColor,
         alignment: .right
@@ -876,11 +878,6 @@ final class LyricsSearchViewController: NSViewController, NSTableViewDataSource,
 
   // MARK: - Formatting
 
-  private static func durationText(_ milliseconds: Int) -> String? {
-    guard milliseconds > 0 else { return nil }
-    let seconds = milliseconds / 1_000
-    return String(format: "%d:%02d", seconds / 60, seconds % 60)
-  }
 }
 
 // MARK: - LyricsSearchTextCellView

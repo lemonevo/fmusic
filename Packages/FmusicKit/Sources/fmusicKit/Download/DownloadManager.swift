@@ -83,6 +83,7 @@ actor DownloadManager: NSObject, DownloadManageable {
   internal let taskQueue: OperationQueue
   internal let fileManager = CacheFileManager.shared
 
+  private let accountInfo: AccountInfo
   private let name: String
   private let networkMonitor: NetworkMonitorFacade
   private let storage: AsyncCoreDataAccessWrapper
@@ -105,6 +106,7 @@ actor DownloadManager: NSObject, DownloadManageable {
   private var _urlSessionIdentifier: String?
 
   init(
+    accountInfo: AccountInfo,
     name: String,
     storage: AsyncCoreDataAccessWrapper,
     requestManager: DownloadRequestManager,
@@ -117,6 +119,7 @@ actor DownloadManager: NSObject, DownloadManageable {
     limitCacheSize: Bool,
     isFailWithPopupError: Bool
   ) {
+    self.accountInfo = accountInfo
     self.name = name
     self.log = OSLog(subsystem: "fmusic", category: name)
     self.storage = storage
@@ -355,31 +358,19 @@ actor DownloadManager: NSObject, DownloadManageable {
   }
 
   func storageExceedsCacheLimit() -> Bool {
-    guard settings.user.cacheLimit != 0 else { return false }
-    return fileManager.completePlayableCacheSize > settings.user.cacheLimit
+    let limit = settings.user.cacheLimit
+    return limit > 0 && fileManager.getPlayableCacheSize(for: accountInfo) > limit
   }
 
-  private func evictCacheIfNeeded() {
-    guard isCacheSizeLimited,
-          settings.user.cacheLimit > 0,
-          UserDefaults.standard.bool(forKey: CacheFileManager.automaticEvictionDefaultsKey),
-          let accountInfo = settings.accounts.active,
-          fileManager.completePlayableCacheSize > settings.user.cacheLimit
+  private func evictCacheIfNeeded() async {
+    guard isCacheSizeLimited, storageExceedsCacheLimit(),
+          UserDefaults.standard.bool(forKey: CacheFileManager.automaticEvictionDefaultsKey)
     else { return }
-
-    let plan = fileManager.makeCacheEvictionPlan(
-      for: accountInfo,
-      limitBytes: Int64(settings.user.cacheLimit)
-    )
-    guard !plan.isEmpty else { return }
-    let removed = fileManager.applyCacheEvictionPlan(plan, accountInfo: accountInfo)
-    os_log(
-      "Cache eviction removed %d files (~%lld bytes)",
-      log: log,
-      type: .info,
-      removed,
-      plan.totalBytes
-    )
+    do {
+      try await storage.maintainCache(for: accountInfo, action: .evict(limitBytes: Int64(settings.user.cacheLimit)))
+    } catch {
+      os_log("Cache cleanup failed: %@", log: log, type: .error, error.localizedDescription)
+    }
   }
 
   private func setupDownloadQueue() async {
@@ -551,6 +542,7 @@ actor DownloadManager: NSObject, DownloadManageable {
         userInfo: DownloadNotification(id: downloadElementUniqueId).asNotificationUserInfo
       )
     }
+    await evictCacheIfNeeded()
     if isCacheSizeLimited, storageExceedsCacheLimit() {
       await requestManager.cancelDownloads()
     }

@@ -14,15 +14,11 @@ enum CoreDataMigrationVersion: String, CaseIterable {
     "fmusic v49" // Remove PlayableFile and Artwork data (they were already deprecated); Account: add apiType
   case v50 = "fmusic v50" // Remove ScrobbleEntry
 
+  case v51 = "fmusic v51" // Ordered track credits and independent display text
+
   // MARK: - Current
 
-  static var current: CoreDataMigrationVersion {
-    guard let latest = allCases.last else {
-      fatalError("no model versions found")
-    }
-
-    return latest
-  }
+  static let current: CoreDataMigrationVersion = .v51
 
   // MARK: - Migration
 
@@ -31,6 +27,8 @@ enum CoreDataMigrationVersion: String, CaseIterable {
     case .v49:
       return .v50
     case .v50:
+      return .v51
+    case .v51:
       return nil
     }
   }

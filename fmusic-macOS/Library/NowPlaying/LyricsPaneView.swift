@@ -38,7 +38,8 @@ final class LyricsPaneView: NSView {
   private var renderedStatus: String?
   private var hasRegisteredObservers = false
 
-  nonisolated(unsafe) private var clockTimer: Timer?
+  private var timeline: LyricTimeline?
+  private var generation = 0
 
   private var player: PlayerFacade { FmusicKit.shared.player }
 
@@ -54,7 +55,6 @@ final class LyricsPaneView: NSView {
   }
 
   deinit {
-    clockTimer?.invalidate()
     NotificationCenter.default.removeObserver(self)
   }
 
@@ -99,12 +99,9 @@ final class LyricsPaneView: NSView {
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     if window != nil {
-      startClock()
       registerObserversIfNeeded()
       refreshSongIfNeeded()
       renderCurrentLine(force: true)
-    } else {
-      stopClock()
     }
   }
 
@@ -143,29 +140,10 @@ final class LyricsPaneView: NSView {
     )
   }
 
-  private func startClock() {
-    guard clockTimer == nil else { return }
-    let timer = Timer(
-      timeInterval: 0.25,
-      target: self,
-      selector: #selector(clockTick),
-      userInfo: nil,
-      repeats: true
-    )
-    RunLoop.main.add(timer, forMode: .common)
-    clockTimer = timer
-  }
-
-  private func stopClock() {
-    clockTimer?.invalidate()
-    clockTimer = nil
-  }
-
-  @objc
-  private func clockTick() {
-    guard player.isPlaying || loadedSongID != player.currentlyPlaying?.id else { return }
-    refreshSongIfNeeded()
-    renderCurrentLine(force: false)
+  func syncPlayback(at time: Double? = nil) {
+    guard window != nil else { return }
+    if time == nil { refreshSongIfNeeded() }
+    renderCurrentLine(force: false, elapsed: time)
   }
 
   // MARK: - Notifications
@@ -206,7 +184,7 @@ final class LyricsPaneView: NSView {
     guard let playable = player.currentlyPlaying, let song = playable.asSong else {
       loadedSongID = nil
       lyrics = nil
-          renderedSongID = nil
+      renderedSongID = nil
       lastRenderedLine = -2
       renderStatus(L10n.tr("Play a song to see the lyrics here."))
       return
@@ -214,6 +192,8 @@ final class LyricsPaneView: NSView {
 
     let songID = song.id
     guard loadedSongID != songID else { return }
+    generation &+= 1
+    let request = generation
     loadedSongID = songID
     lyrics = nil
     renderedSongID = nil
@@ -232,13 +212,14 @@ final class LyricsPaneView: NSView {
       guard let self else { return }
       guard let lyricsList = try? await FmusicKit.shared.getMeta(account.info)
         .librarySyncer.parseLyrics(relFilePath: lyricsRelFilePath),
-        self.loadedSongID == songID
+        self.generation == request, self.loadedSongID == songID
       else { return }
       guard let structuredLyrics = lyricsList.getFirstSyncedLyricsOrUnsyncedAsDefault()
       else {
         self.renderStatus(L10n.tr("No Lyrics"))
         return
       }
+      self.timeline = LyricTimeline(structuredLyrics)
       self.lyrics = structuredLyrics
       self.renderLyrics()
       if !structuredLyrics.isWordTimed {
@@ -269,13 +250,13 @@ final class LyricsPaneView: NSView {
     lineLocations = []
   }
 
-  private func renderLyrics() {
+  private func renderLyrics(elapsed: Double? = nil) {
     guard let lyrics, !lyrics.line.isEmpty else {
       renderStatus(L10n.tr("No Lyrics"))
       return
     }
 
-    let currentIndex = max(0, currentSyncedLineIndex())
+    let currentIndex = currentSyncedLineIndex(elapsed)
     let output = NSMutableAttributedString()
     lineLocations = []
 
@@ -290,7 +271,7 @@ final class LyricsPaneView: NSView {
       lineLocations.append(output.length)
       let isCurrent = index == currentIndex
       let text = line.value.isEmpty ? " " : line.value
-      var attributes: [NSAttributedString.Key: Any] = [
+      let attributes: [NSAttributedString.Key: Any] = [
         .font: isCurrent ? currentFont : normalFont,
         .foregroundColor: isCurrent
           ? NSColor.white
@@ -315,26 +296,39 @@ final class LyricsPaneView: NSView {
     renderedStatus = nil
     renderedSongID = player.currentlyPlaying?.id
     lastRenderedLine = currentIndex
-    scrollToLine(currentIndex)
+    scrollToLine(max(0, currentIndex))
   }
 
-  private func renderCurrentLine(force: Bool) {
+  private func renderCurrentLine(force: Bool, elapsed: Double? = nil) {
     guard let lyrics, !lyrics.line.isEmpty else { return }
-    let currentIndex = max(0, currentSyncedLineIndex())
-    if !force, currentIndex == lastRenderedLine, renderedSongID == player.currentlyPlaying?.id {
+    let currentIndex = currentSyncedLineIndex(elapsed)
+    guard !force, renderedSongID == loadedSongID, lineLocations.count == lyrics.line.count,
+          let text = textView.textStorage else {
+      renderLyrics(elapsed: elapsed)
       return
     }
-    renderLyrics()
+    guard currentIndex != lastRenderedLine else { return }
+    // Keep translations and paragraph layout intact when the highlight moves.
+    text.beginEditing()
+    for row in [lastRenderedLine, currentIndex] where lyrics.line.indices.contains(row) {
+      let active = row == currentIndex
+      let length = max(1, lyrics.line[row].value.utf16.count) + 1
+      let range = NSRange(location: lineLocations[row], length: length)
+      text.addAttributes([
+        .font: NSFont.systemFont(ofSize: active ? 29 : 24, weight: active ? .bold : .semibold),
+        .foregroundColor: NSColor.white.withAlphaComponent(active ? 1 : 0.72),
+      ], range: range)
+    }
+    text.endEditing()
+    lastRenderedLine = currentIndex
+    scrollToLine(max(0, currentIndex))
   }
 
-  private func currentSyncedLineIndex() -> Int {
-    guard let lyrics else { return -1 }
-    return LyricsPresentation.currentLineIndex(
-      lyrics: lyrics,
-      elapsed: player.elapsedTime,
-      userOffsetMs: FmusicKit.shared.storage.settings.user.lyricsOffsetMs,
-      leadTime: LyricsPresentation.leadTime
-    )
+  private func currentSyncedLineIndex(_ elapsed: Double?) -> Int {
+    timeline?.line(
+      at: elapsed ?? player.elapsedTime,
+      userOffsetMs: FmusicKit.shared.storage.settings.user.lyricsOffsetMs + TrackLyricTiming.correction(player.currentlyPlaying)
+    ) ?? -1
   }
 
   private func scrollToLine(_ lineIndex: Int) {
@@ -359,8 +353,12 @@ final class LyricsPaneView: NSView {
       context.duration = 0.38
       context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
       clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: target))
-    } completionHandler: {
-      self.textView.enclosingScrollView?.reflectScrolledClipView(clipView)
+    } completionHandler: { [weak self, weak clipView] in
+      Task { @MainActor in
+        guard let self, let clipView, let scroll = self.textView.enclosingScrollView,
+              scroll.contentView === clipView else { return }
+        scroll.reflectScrolledClipView(clipView)
+      }
     }
   }
 }

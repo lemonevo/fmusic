@@ -50,6 +50,7 @@ final class NetworkSessionDelegate: NSObject, URLSessionDataDelegate {
     completionHandler: @escaping (URLSession.ResponseDisposition) -> ()
   ) {
     guard let stream = stream(for: dataTask) else {
+      completionHandler(.cancel)
       return
     }
     stream.didReceive(response: response as? HTTPURLResponse)

@@ -23,6 +23,7 @@ import Foundation
 import MediaPlayer
 #if canImport(AppKit) && !targetEnvironment(macCatalyst)
   import AppKit
+  import CryptoKit
 #endif
 
 // MARK: - NowPlayingInfoCenterHandler
@@ -37,6 +38,22 @@ public class NowPlayingInfoCenterHandler {
   private var accountNotificationHandler: AccountNotificationHandler?
   /// Last position pushed to the system; the full metadata/artwork push is expensive.
   private var lastPushedElapsedTime: Double = .nan
+  private var artworkTask: Task<Void, Never>?
+  #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+    private var encodedCover: (track: UInt64, path: String?, image: PlatformImage, data: Data, identifier: String)?
+
+    static func trackIdentifier(_ uri: String) -> UInt64 {
+      SHA256.hash(data: Data(uri.utf8)).prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    }
+
+    @concurrent
+    static func encodeCover(_ pixels: CGImage) async -> (Data, String)? {
+      guard !Task.isCancelled else { return nil }
+      guard let data = PlatformImages.jpegData(from: pixels, quality: 0.86)
+        ?? NSBitmapImageRep(cgImage: pixels).representation(using: .png, properties: [:]) else { return nil }
+      return (data, Data(SHA256.hash(data: data)).base64EncodedString())
+    }
+  #endif
 
   init(
     musicPlayer: AudioPlayer,
@@ -77,18 +94,34 @@ public class NowPlayingInfoCenterHandler {
     #if canImport(AppKit) && !targetEnvironment(macCatalyst)
       NotificationCenter.default.addObserver(
         self,
-        selector: #selector(appIconDidChange),
+        selector: #selector(refreshCurrentArtwork),
+        name: .librarySongsSynced,
+        object: nil
+      )
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(refreshCurrentArtwork),
         name: Notification.Name("fmusic.mac.appIconChanged"),
         object: nil
       )
     #endif
   }
 
+  /// MediaPlayer requests images on its own queue. Both the initial and the
+  /// asynchronously decoded cover must be usable outside the main actor.
+  static func systemArtwork(_ image: PlatformImage) -> MPMediaItemArtwork {
+    MPMediaItemArtwork(boundsSize: image.size, requestHandler: { @Sendable _ in image })
+  }
+
   private func updateNowPlayingInfo(playable: AbstractPlayable) {
     let albumTitle = playable.asSong?.album?.name ?? ""
     let nowPlaying = displayNowPlayingInfo(for: playable)
 
+    artworkTask?.cancel()
     var artworkImage = PlatformImages.empty
+    #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+      var coverPath: String?
+    #endif
     if let accountInfo = playable.account?.info {
       #if canImport(UIKit)
         artworkImage = LibraryEntityImage.getImageToDisplayImmediately(
@@ -100,8 +133,10 @@ public class NowPlayingInfoCenterHandler {
         )
       #elseif canImport(AppKit)
         let setting = storage.settings.accounts.getSetting(accountInfo).read
-        if let imagePath = playable.imagePath(setting: setting.artworkDisplayPreference),
-           let loaded = ArtworkImageLoader.image(atPath: imagePath, useCache: true) {
+        coverPath = playable.imagePath(setting: setting.artworkDisplayPreference)
+        if let imagePath = coverPath,
+           let loaded = ArtworkImageLoader.cachedImage(atPath: imagePath, maxPixelSize: 512)
+             ?? ArtworkImageLoader.cachedImage(atPath: imagePath, maxPixelSize: 160) {
           artworkImage = loaded
         } else if let appIcon = NSApp?.applicationIconImage, appIcon.size.width > 0 {
           artworkImage = appIcon
@@ -139,18 +174,44 @@ public class NowPlayingInfoCenterHandler {
           .asDouble
       ),
 
-      MPMediaItemPropertyArtwork: MPMediaItemArtwork(
-        boundsSize: concurrentSafeArtworkImage.size,
-        requestHandler: { @Sendable size -> PlatformImage in
-          // this completion handler is not called in main thread!
-          return concurrentSafeArtworkImage
-        }
-      ),
+      MPMediaItemPropertyArtwork: Self.systemArtwork(concurrentSafeArtworkImage),
     ]
-    #if canImport(AppKit)
-    // MediaRemote cannot encode MPMediaItemArtwork; ship the encoded bytes as well.
-    if let artworkData = concurrentSafeArtworkImage.platformPNGData() {
-      nowPlayingInfo[NowPlayingInfoKey.artworkData] = artworkData
+    #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+    // Publish timing immediately. Only merge artwork into the latest metadata,
+    // since playback may have advanced while the cover was being decoded.
+    let trackID = playable.objectID
+    let track = Self.trackIdentifier(trackID.uriRepresentation().absoluteString)
+    if !backendAudioPlayer.isPlaying {
+      nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = NSNumber(value: 0)
+    }
+    nowPlayingInfo[MPMediaItemPropertyPersistentID] = NSNumber(value: track)
+    if let cached = encodedCover, cached.track == track, cached.path == coverPath {
+      nowPlayingInfo[MPMediaItemPropertyArtwork] = Self.systemArtwork(cached.image)
+      nowPlayingInfo[NowPlayingInfoKey.artworkData] = cached.data
+      nowPlayingInfo[NowPlayingInfoKey.artworkIdentifier] = cached.identifier
+    } else {
+      encodedCover = nil
+      // Do not let the system cache the app icon as the new track's cover.
+      if coverPath != nil { nowPlayingInfo.removeValue(forKey: MPMediaItemPropertyArtwork) }
+    }
+    artworkTask = Task { [weak self] in
+      var image = concurrentSafeArtworkImage
+      if let path = coverPath {
+        guard let loaded = await ArtworkImageLoader.imageAsync(atPath: path, maxPixelSize: 512) else { return }
+        image = loaded
+      }
+      guard !Task.isCancelled, self?.encodedCover?.image !== image,
+            let pixels = image.platformCGImage,
+            let (bytes, identifier) = await Self.encodeCover(pixels),
+            let self, !Task.isCancelled, self.musicPlayer.currentlyPlaying?.objectID == trackID,
+            var info = self.nowPlayingCenter.nowPlayingInfo,
+            (info[MPMediaItemPropertyPersistentID] as? NSNumber)?.uint64Value == track else { return }
+      self.encodedCover = (track, coverPath, image, bytes, identifier)
+      info[MPMediaItemPropertyArtwork] = Self.systemArtwork(image)
+      info[NowPlayingInfoKey.artworkData] = bytes
+      info[NowPlayingInfoKey.artworkIdentifier] = identifier
+      info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.backendAudioPlayer.elapsedTime
+      self.nowPlayingCenter.nowPlayingInfo = info
     }
     #endif
     nowPlayingCenter.nowPlayingInfo = nowPlayingInfo
@@ -171,22 +232,14 @@ public class NowPlayingInfoCenterHandler {
     guard let downloadNotification = DownloadNotification.fromNotification(notification),
           let curPlayable = musicPlayer.currentlyPlaying
     else { return }
-    if curPlayable.uniqueID == downloadNotification.id {
-      Task { @MainActor in
-        updateNowPlayingInfo(playable: curPlayable)
-      }
-    }
-    if let artwork = curPlayable.artwork,
-       artwork.uniqueID == downloadNotification.id {
-      Task { @MainActor in
-        updateNowPlayingInfo(playable: curPlayable)
-      }
+    if curPlayable.uniqueID == downloadNotification.id || curPlayable.artwork?.uniqueID == downloadNotification.id {
+      updateNowPlayingInfo(playable: curPlayable)
     }
   }
 
   #if canImport(AppKit) && !targetEnvironment(macCatalyst)
     @objc
-    private func appIconDidChange() {
+    private func refreshCurrentArtwork() {
       guard let curPlayable = musicPlayer.currentlyPlaying else { return }
       updateNowPlayingInfo(playable: curPlayable)
     }
@@ -213,6 +266,11 @@ extension NowPlayingInfoCenterHandler: MusicPlayable {
   }
 
   public func didStopPlaying() {
+    artworkTask?.cancel()
+    artworkTask = nil
+    #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+      encodedCover = nil
+    #endif
     nowPlayingCenter.nowPlayingInfo = nil
     nowPlayingCenter.playbackState = .stopped
   }
@@ -236,13 +294,20 @@ extension NowPlayingInfoCenterHandler: MusicPlayable {
     info[MPNowPlayingInfoPropertyPlaybackRate] = NSNumber(
       value: backendAudioPlayer.playbackRate.asDouble
     )
+    #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+      if !backendAudioPlayer.isPlaying { info[MPNowPlayingInfoPropertyPlaybackRate] = NSNumber(value: 0) }
+    #endif
     nowPlayingCenter.nowPlayingInfo = info
     lastPushedElapsedTime = elapsed
   }
 
   public func didPlaylistChange() {}
 
-  public func didArtworkChange() {}
+  public func didArtworkChange() {
+    if let playable = musicPlayer.currentlyPlaying, nowPlayingCenter.nowPlayingInfo != nil {
+      updateNowPlayingInfo(playable: playable)
+    }
+  }
 
   public func didNowPlayingInfoChange() {
     if let curPlayable = musicPlayer.currentlyPlaying {

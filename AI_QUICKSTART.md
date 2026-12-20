@@ -1,6 +1,6 @@
 # fmusic 项目说明与运行指南（供 AI 协作使用）
 
-> 仓库路径：`/Users/apple/Downloads/ceshi/fmusic`
+> 以下命令均从仓库根目录运行。
 > 技术栈：Swift 6 / AppKit（macOS 14+，液态玻璃适配 macOS 26+）/ SwiftPM 跨平台核心（iOS 17+ / macOS 14+）
 
 ---
@@ -29,21 +29,18 @@ fmusic/
 不要手动修改 `fmusic.xcodeproj/project.pbxproj` 的 Sources，直接运行同步脚本：
 
 ```bash
-cd /Users/apple/Downloads/ceshi/fmusic
 ruby BuildTools/sync-macos-sources.rb
 ```
 
 ### 2.2 编译共享核心包（FmusicKit）
 
 ```bash
-cd /Users/apple/Downloads/ceshi/fmusic/Packages/FmusicKit
-swift build
+swift build --package-path Packages/FmusicKit
 ```
 
 ### 2.3 编译 macOS AppKit 应用（Debug）
 
 ```bash
-cd /Users/apple/Downloads/ceshi/fmusic
 xcodebuild -project fmusic.xcodeproj -scheme fmusic-macOS -configuration Debug \
   -destination 'platform=macOS' -derivedDataPath /tmp/fm-mac-dd \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" build
@@ -52,8 +49,9 @@ xcodebuild -project fmusic.xcodeproj -scheme fmusic-macOS -configuration Debug \
 ### 2.4 安装测试副本并启动（不动 `/Applications`）
 
 ```bash
-pkill -f "fmusic-AppKit" 2>/dev/null; sleep 1
-rm -rf ~/Applications/fmusic-AppKit.app
+# 先退出旧版本。已有测试副本时先手动移到废纸篓。
+mkdir -p ~/Applications
+test ! -e ~/Applications/fmusic-AppKit.app || exit 1
 cp -R /tmp/fm-mac-dd/Build/Products/Debug/fmusic.app ~/Applications/fmusic-AppKit.app
 codesign --force --deep --sign - --identifier lol.levo.fmusic ~/Applications/fmusic-AppKit.app
 open ~/Applications/fmusic-AppKit.app

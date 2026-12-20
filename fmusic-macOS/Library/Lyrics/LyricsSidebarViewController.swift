@@ -73,7 +73,9 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
   private var lyrics: StructuredLyrics?
   private var loadedSongID: String?
   private var currentLine = -1
-  private var lastActiveTime: TimeInterval = -1
+  private var timeline: LyricTimeline?
+  private var loadGeneration = 0
+  private var seekTarget: Double = 0
   private var seekHoldUntil: CFTimeInterval = 0
   private var syllableCache = [[LyricsSyllableTiming]]()
   private var cachedRowHeights = [CGFloat]()
@@ -270,10 +272,10 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
 
   private func startSyncTimerIfNeeded() {
     guard isPaneVisible, syncTimer == nil, view.window != nil else { return }
-    guard player.isPlaying || scrollTargetY != nil else { return }
+    guard scrollTargetY != nil else { return }
     let timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) {
       [weak self] _ in
-      Task { @MainActor in self?.syncTick() }
+      MainActor.assumeIsolated { self?.syncTick() }
     }
     RunLoop.main.add(timer, forMode: .common)
     syncTimer = timer
@@ -313,6 +315,7 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
 
   private func loadLyrics(force: Bool = false) {
     guard let song = player.currentlyPlaying?.asSong else {
+      loadGeneration &+= 1
       loadedSongID = nil
       lyrics = nil
       syllableCache = []
@@ -322,6 +325,11 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
     }
     let songID = song.id
     guard force || loadedSongID != songID else { return }
+    loadGeneration &+= 1
+    let generation = loadGeneration
+    seekHoldUntil = 0
+    scrollTargetY = nil
+    scrollVelocity = 0
     loadedSongID = songID
     lyrics = nil
     currentLine = -1
@@ -340,7 +348,7 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
       guard let self else { return }
       let lyricsList = try? await FmusicKit.shared.getMeta(account.info)
         .librarySyncer.parseLyrics(relFilePath: lyricsRelFilePath)
-      guard self.loadedSongID == songID else { return }
+      guard self.loadGeneration == generation, self.loadedSongID == songID else { return }
       guard let structured = lyricsList?.getFirstSyncedLyricsOrUnsyncedAsDefault(),
             !structured.line.isEmpty
       else {
@@ -366,10 +374,11 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
       renderStatus(L10n.tr("No Lyrics"))
       return
     }
+    let generation = loadGeneration
     renderStatus(L10n.tr("Searching online lyrics…"))
     Task { @MainActor [weak self] in
       let found = await OnlineLyricsService.shared.matchLyrics(for: song)
-      guard let self, self.loadedSongID == song.id else { return }
+      guard let self, self.loadGeneration == generation, self.loadedSongID == song.id else { return }
       if !found, self.lyrics == nil {
         self.renderStatus(L10n.tr("No Lyrics"))
       }
@@ -455,6 +464,7 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
 
   private func apply(lyrics structuredLyrics: StructuredLyrics) {
     lyrics = structuredLyrics
+    timeline = LyricTimeline(structuredLyrics)
     let durations = LyricsTimingMap.estimatedDurations(for: structuredLyrics.line)
     syllableCache = structuredLyrics.line.indices.map { index in
       LyricsTimingMap.syllables(
@@ -484,29 +494,22 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
 
   @objc
   private func syncTick() {
-    guard view.window != nil else { return }
-    stepScrollSpring()
-    if player.isPlaying {
-      updateActiveLine(force: false)
-    } else if scrollTargetY == nil {
+    guard isPaneVisible, view.window != nil else {
       stopSyncTimer()
-    }
-  }
-
-  private func updateActiveLine(force: Bool) {
-    guard let lyrics, !lyrics.line.isEmpty else { return }
-    if !force, CACurrentMediaTime() < seekHoldUntil {
       return
     }
-    let time = player.elapsedTime
-    guard force || abs(time - lastActiveTime) > 0.016 else { return }
-    lastActiveTime = time
+    stepScrollSpring()
+    if scrollTargetY == nil { stopSyncTimer() }
+  }
 
-    let index = LyricsPresentation.currentLineIndex(
-      lyrics: lyrics,
-      elapsed: time,
-      userOffsetMs: storage.settings.user.lyricsOffsetMs
-    )
+  private func updateActiveLine(force: Bool, elapsed: Double? = nil) {
+    guard let timeline, let lyrics, lyrics.synced else { return }
+    let time = elapsed ?? player.elapsedTime
+    if !force, CACurrentMediaTime() < seekHoldUntil,
+       abs(time - seekTarget) > 0.1 { return }
+    seekHoldUntil = 0
+    let offset = storage.settings.user.lyricsOffsetMs + TrackLyricTiming.correction(player.currentlyPlaying)
+    let index = timeline.line(at: time, userOffsetMs: offset)
     let previous = currentLine
     let isFirst = isInitialScroll
     isInitialScroll = false
@@ -514,7 +517,9 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
     if index != previous {
       currentLine = index
       refreshVisibleRows(animated: !isFirst)
-      if index >= 0, isAutoScrollAllowed {
+      if index < 0, previous >= 0, isAutoScrollAllowed {
+        scrollToRow(0, animated: false)
+      } else if index >= 0, isAutoScrollAllowed {
         let isRealigning = needsRealignAfterUserScroll
         needsRealignAfterUserScroll = false
         let soft = isRealigning || (previous >= 0 && abs(index - previous) > 1)
@@ -533,11 +538,13 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
           soft: true
         )
       }
-      refreshActiveFill()
+      refreshActiveFill(at: LyricsPresentation.playbackTime(
+        elapsed: time, lyricsOffsetMs: lyrics.offset, userOffsetMs: offset
+      ))
     }
   }
 
-  private func refreshActiveFill() {
+  private func refreshActiveFill(at time: Double) {
     guard let lyrics,
           lyrics.line.indices.contains(currentLine),
           let cell = tableView.view(
@@ -550,7 +557,7 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
       syllables: syllableCache.indices.contains(currentLine)
         ? syllableCache[currentLine]
         : [],
-      time: playbackLyricsTime()
+      time: time
     )
   }
 
@@ -598,7 +605,7 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
     return LyricsPresentation.playbackTime(
       elapsed: player.elapsedTime,
       lyricsOffsetMs: lyrics.offset,
-      userOffsetMs: storage.settings.user.lyricsOffsetMs
+      userOffsetMs: storage.settings.user.lyricsOffsetMs + TrackLyricTiming.correction(player.currentlyPlaying)
     )
   }
 
@@ -689,13 +696,13 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
           let start = lyrics.line[row].start
     else { return }
     let offsetSeconds = (
-      Double(lyrics.offset) + Double(storage.settings.user.lyricsOffsetMs)
+      Double(lyrics.offset) + Double(storage.settings.user.lyricsOffsetMs + TrackLyricTiming.correction(player.currentlyPlaying))
     ) / 1000.0
     let targetSecond = max(0, Double(start) / 1000.0 - offsetSeconds)
     suppressAutoScrollUntil = nil
     needsRealignAfterUserScroll = false
     seekHoldUntil = CACurrentMediaTime() + 0.45
-    lastActiveTime = targetSecond
+    seekTarget = targetSecond
     currentLine = row
     refreshVisibleRows(animated: true)
     scrollToRow(row, animated: true, soft: true)
@@ -747,10 +754,7 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
 
   // MARK: - MusicPlayable
 
-  func didStartPlayingFromBeginning() {
-    loadLyrics(force: true)
-    startSyncTimerIfNeeded()
-  }
+  func didStartPlayingFromBeginning() {}
 
   func didStartPlaying() {
     loadLyrics()
@@ -770,10 +774,13 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
   }
 
   func didElapsedTimeChange() {}
-  func didLyricsTimeChange(time: CMTime) {}
+  func didLyricsTimeChange(time: CMTime) {
+    guard isPaneVisible, view.window?.isMiniaturized == false, lyrics != nil else { return }
+    updateActiveLine(force: false, elapsed: time.seconds)
+  }
 
   func didPlaylistChange() {
-    loadLyrics(force: true)
+    loadLyrics()
   }
 
   func didArtworkChange() {}
@@ -785,976 +792,4 @@ final class LyricsSidebarViewController: NSViewController, MusicPlayable,
   func didShuffleChange() {}
   func didRepeatChange() {}
   func didPlaybackRateChange() {}
-}
-
-// MARK: - LyricsGlyphView
-
-/// Stacked glyph rasters: an optional dark-mode single-word white glow layer,
-/// the dim line, and the bright line clipped by a `LyricsSyllableMaskLayer`.
-/// Shared by both the sidebar lyrics pane and the fullscreen Now Playing view.
-@MainActor
-private final class LyricsGlyphView: NSView {
-  static let glowPadding: CGFloat = 10
-
-  private let glowLayer = CALayer()
-  private let dimLayer = CALayer()
-  private let brightLayer = CALayer()
-  let syllableMask = LyricsSyllableMaskLayer()
-  let glowMask = LyricsGlowMaskLayer()
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.masksToBounds = false
-    glowLayer.contentsGravity = .resize
-    glowLayer.mask = glowMask
-    glowLayer.isHidden = true
-    dimLayer.contentsGravity = .resize
-    brightLayer.contentsGravity = .resize
-    brightLayer.mask = syllableMask
-    layer?.addSublayer(glowLayer)
-    layer?.addSublayer(dimLayer)
-    layer?.addSublayer(brightLayer)
-  }
-
-  required init?(coder: NSCoder) {
-    nil
-  }
-
-  override func layout() {
-    super.layout()
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    let pad = Self.glowPadding
-    let paddedBounds = bounds.insetBy(dx: -pad, dy: -pad)
-    glowLayer.frame = paddedBounds
-    glowMask.setFrameWithoutAnimation(CGRect(origin: .zero, size: paddedBounds.size))
-    dimLayer.frame = bounds
-    brightLayer.frame = bounds
-    syllableMask.setFrameWithoutAnimation(CGRect(origin: .zero, size: bounds.size))
-    let scale = window?.backingScaleFactor ?? 2
-    glowLayer.contentsScale = scale
-    dimLayer.contentsScale = scale
-    brightLayer.contentsScale = scale
-    CATransaction.commit()
-  }
-
-  func setImages(dim: CGImage?, bright: CGImage?, glow: CGImage?) {
-    dimLayer.contents = dim
-    brightLayer.contents = bright
-    brightLayer.isHidden = bright == nil
-    glowLayer.contents = glow
-    glowLayer.isHidden = glow == nil
-    if glow == nil {
-      glowMask.reset()
-    }
-  }
-
-  func updateMask(rects: [[CGRect]]) {
-    syllableMask.update(rects: rects)
-    let pad = Self.glowPadding
-    let paddedRects = rects.map { syllableRects in
-      syllableRects.map { $0.offsetBy(dx: pad, dy: pad) }
-    }
-    glowMask.update(rects: paddedRects)
-  }
-
-  func apply(progress: [CGFloat], glowIntensities: [CGFloat]) {
-    syllableMask.apply(progress: progress)
-    if !glowLayer.isHidden {
-      glowMask.apply(intensities: glowIntensities)
-    }
-  }
-}
-
-// MARK: - LyricsSidebarCellView
-
-/// One lyric row centered vertically inside its stable row box:
-/// blurred inactive raster (24 pt semibold) or sharp active dim+bright rasters (29 pt bold)
-/// plus an optional translation label underneath.
-@MainActor
-private final class LyricsSidebarCellView: NSTableCellView {
-  /// The large Now Playing host is always dark; the inspector follows the window.
-  var forcesDarkRaster = false
-
-  private static let activeFontSize: CGFloat = 29
-  private static let inactiveFontSize: CGFloat = 24
-  private static let translationFontSize: CGFloat = 17
-  private static let translationSpacing: CGFloat = 6
-
-  private static func activeBrightColor(isDark: Bool) -> NSColor {
-    isDark ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1) : NSColor(white: 0.32, alpha: 1)
-  }
-
-  private static func activeDimColor(isDark: Bool) -> NSColor {
-    isDark ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.45) : NSColor(white: 0.32, alpha: 0.55)
-  }
-
-  private static func inactiveColor(isDark: Bool) -> NSColor {
-    isDark ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.45) : NSColor(white: 0.5, alpha: 1)
-  }
-
-  private static func activeTranslationColor(isDark: Bool) -> NSColor {
-    isDark ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72) : NSColor(white: 0.34, alpha: 0.82)
-  }
-
-  private static func isDark(_ appearance: NSAppearance) -> Bool {
-    appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-  }
-
-  private static let blurContext = CIContext(options: nil)
-  private static let rasterCache: NSCache<NSString, NSImage> = {
-    let cache = NSCache<NSString, NSImage>()
-    cache.countLimit = 240
-    cache.totalCostLimit = 16 * 1024 * 1024
-    return cache
-  }()
-
-  private let contentContainer = NSView()
-  private let glyphView = LyricsGlyphView()
-  private let translationLabel = NSTextField(wrappingLabelWithString: "")
-
-  private var containerLeading: NSLayoutConstraint?
-  private var containerTrailing: NSLayoutConstraint?
-  private var glyphHeightConstraint: NSLayoutConstraint?
-  private var translationTopConstraint: NSLayoutConstraint?
-  private var isActiveLine = false
-  private var isDarkMode = false
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.masksToBounds = false
-
-    contentContainer.wantsLayer = true
-    contentContainer.layer?.masksToBounds = false
-    contentContainer.translatesAutoresizingMaskIntoConstraints = false
-
-    glyphView.translatesAutoresizingMaskIntoConstraints = false
-    translationLabel.isEditable = false
-    translationLabel.isSelectable = false
-    translationLabel.drawsBackground = false
-    translationLabel.maximumNumberOfLines = 0
-    translationLabel.lineBreakMode = .byWordWrapping
-    translationLabel.cell?.wraps = true
-    translationLabel.translatesAutoresizingMaskIntoConstraints = false
-
-    contentContainer.addSubview(glyphView)
-    contentContainer.addSubview(translationLabel)
-    addSubview(contentContainer)
-
-    let leading = contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 22)
-    let trailing = contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -22)
-    let glyphHeight = glyphView.heightAnchor.constraint(equalToConstant: 36)
-    let transTop = translationLabel.topAnchor.constraint(
-      equalTo: glyphView.bottomAnchor,
-      constant: Self.translationSpacing
-    )
-    containerLeading = leading
-    containerTrailing = trailing
-    glyphHeightConstraint = glyphHeight
-    translationTopConstraint = transTop
-
-    NSLayoutConstraint.activate([
-      leading,
-      trailing,
-      contentContainer.centerYAnchor.constraint(equalTo: centerYAnchor),
-
-      glyphView.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-      glyphView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-      glyphView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-      glyphHeight,
-
-      transTop,
-      translationLabel.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-      translationLabel.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-      translationLabel.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-    ])
-  }
-
-  required init?(coder: NSCoder) {
-    nil
-  }
-
-  override func prepareForReuse() {
-    super.prepareForReuse()
-    glyphView.setImages(dim: nil, bright: nil, glow: nil)
-    translationLabel.stringValue = ""
-    contentContainer.layer?.removeAllAnimations()
-    contentContainer.layer?.transform = CATransform3DIdentity
-  }
-
-  func configure(
-    line: LyricsLine,
-    isActive: Bool,
-    isDark: Bool,
-    syllables: [LyricsSyllableTiming],
-    time: TimeInterval,
-    inset: CGFloat,
-    contentWidth: CGFloat,
-    animated: Bool = false
-  ) {
-    containerLeading?.constant = inset
-    containerTrailing?.constant = -inset
-
-    let wasActive = isActiveLine
-    isActiveLine = isActive
-    let fontSize = isActive ? Self.activeFontSize : Self.inactiveFontSize
-    let weight: NSFont.Weight = isActive ? .bold : .semibold
-    let font = NSFont.systemFont(ofSize: fontSize, weight: weight)
-    let paragraph = LyricsPresentation.paragraphStyle(lineSpacing: 6)
-
-    let text = line.value.isEmpty ? " " : line.value
-    let width = max(80, contentWidth)
-    let layout = LyricsTextLayout(
-      text: NSAttributedString(
-        string: text,
-        attributes: [
-          .font: font,
-          .foregroundColor: NSColor.white,
-          .paragraphStyle: paragraph,
-        ]
-      ),
-      width: width,
-      maximumNumberOfLines: 6,
-      lineBreakMode: .byWordWrapping
-    )
-    let imageHeight = max(ceil(layout.height), ceil(fontSize * 1.3))
-    glyphHeightConstraint?.constant = imageHeight
-    let scale = window?.backingScaleFactor ?? 2
-    let size = CGSize(width: width, height: imageHeight)
-
-    let resolvedDark = isDark || forcesDarkRaster
-    isDarkMode = resolvedDark
-    // Catalyst `LyricTableCell.updateBlurredImageIfNeeded`: inactive lines get a soft
-    // Core Image Gaussian blur while the active line stays razor sharp.
-    let blurRadius = isActive ? 0 : 1.6 * scale
-    let dimColor = isActive
-      ? Self.activeDimColor(isDark: resolvedDark)
-      : Self.inactiveColor(isDark: resolvedDark)
-    let dimImage = Self.raster(
-      text: text,
-      width: width,
-      layout: layout,
-      size: size,
-      scale: scale,
-      color: dimColor,
-      blurRadius: blurRadius,
-      isDark: resolvedDark
-    )
-    if isActive {
-      let brightImage = Self.raster(
-        text: text,
-        width: width,
-        layout: layout,
-        size: size,
-        scale: scale,
-        color: Self.activeBrightColor(isDark: resolvedDark),
-        blurRadius: 0,
-        isDark: resolvedDark
-      )
-      // Subtle, glyph-hugging white glow on sustained notes in dark mode.
-      let hasLongNote = resolvedDark && syllables.contains { $0.isWordTimed && $0.duration > 0.45 }
-      let pad = LyricsGlyphView.glowPadding
-      let glowImage: CGImage? = hasLongNote
-        ? Self.raster(
-          text: text,
-          width: width,
-          layout: layout,
-          size: CGSize(width: width + pad * 2, height: imageHeight + pad * 2),
-          origin: CGPoint(x: pad, y: pad),
-          scale: scale,
-          color: NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.9),
-          blurRadius: 3.0 * scale,
-          isDark: true
-        )
-        : nil
-      glyphView.setImages(dim: dimImage, bright: brightImage, glow: glowImage)
-      glyphView.updateMask(rects: Self.maskRects(
-        layout: layout,
-        syllables: syllables,
-        height: imageHeight
-      ))
-      glyphView.apply(
-        progress: syllables.map { $0.progress(at: time) },
-        glowIntensities: resolvedDark ? syllables.map { $0.glowIntensity(at: time) } : []
-      )
-    } else {
-      glyphView.setImages(dim: dimImage, bright: nil, glow: nil)
-      glyphView.updateMask(rects: [])
-    }
-
-    let translationText = line.translation?
-      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    if translationText.isEmpty {
-      translationLabel.stringValue = ""
-      translationLabel.isHidden = true
-      translationTopConstraint?.constant = 0
-    } else {
-      translationLabel.isHidden = false
-      translationTopConstraint?.constant = Self.translationSpacing
-      let translationParagraph = LyricsPresentation.paragraphStyle(lineSpacing: 3)
-      translationLabel.attributedStringValue = NSAttributedString(
-        string: translationText,
-        attributes: [
-          .font: NSFont.systemFont(ofSize: Self.translationFontSize, weight: .regular),
-          .foregroundColor: isActive
-            ? Self.activeTranslationColor(isDark: resolvedDark)
-            : Self.inactiveColor(isDark: resolvedDark),
-          .paragraphStyle: translationParagraph,
-        ]
-      )
-    }
-
-    let targetScale: CGFloat = isActive ? 1.0 : 0.97
-    let targetTransform = CATransform3DMakeScale(targetScale, targetScale, 1)
-    if animated, wasActive != isActive,
-       !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      let spring = CASpringAnimation(keyPath: "transform.scale")
-      spring.fromValue = isActive ? 0.97 : 1.0
-      spring.toValue = targetScale
-      spring.mass = 1
-      spring.stiffness = 220
-      spring.damping = 20
-      spring.initialVelocity = 0.2
-      spring.duration = spring.settlingDuration
-      contentContainer.layer?.add(spring, forKey: "lineScale")
-      contentContainer.layer?.transform = targetTransform
-
-      let fade = CABasicAnimation(keyPath: "opacity")
-      fade.fromValue = isActive ? 0.65 : 1.0
-      fade.toValue = 1.0
-      fade.duration = 0.18
-      fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      contentContainer.layer?.add(fade, forKey: "lineFade")
-    } else {
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      contentContainer.layer?.transform = targetTransform
-      CATransaction.commit()
-    }
-  }
-
-  /// Called at display rate: only the syllable mask widths and dark-mode glow opacities change.
-  func updateFill(syllables: [LyricsSyllableTiming], time: TimeInterval) {
-    guard isActiveLine else { return }
-    glyphView.apply(
-      progress: syllables.map { $0.progress(at: time) },
-      glowIntensities: isDarkMode ? syllables.map { $0.glowIntensity(at: time) } : []
-    )
-  }
-
-  private static func raster(
-    text: String,
-    width: CGFloat,
-    layout: LyricsTextLayout,
-    size: CGSize,
-    origin: CGPoint = .zero,
-    scale: CGFloat,
-    color: NSColor,
-    blurRadius: CGFloat,
-    isDark: Bool
-  )
-    -> CGImage? {
-    let key = "v3|\(isDark)|\(width)|\(size.width)x\(size.height)|\(scale)|\(blurRadius)|\(color.description)|\(text)" as NSString
-    if let cached = rasterCache.object(forKey: key),
-       let cgImage = cached.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-      return cgImage
-    }
-    guard let sharp = LyricsRasterizer.image(
-      layout: layout,
-      size: size,
-      scale: scale,
-      origin: origin,
-      foregroundColor: color
-    )
-    else { return nil }
-    let result: CGImage?
-    if blurRadius > 0 {
-      result = blurred(sharp, radius: blurRadius)
-    } else {
-      result = sharp
-    }
-    if let result {
-      let pixelCost = Int(size.width * size.height * scale * scale * 4)
-      rasterCache.setObject(
-        NSImage(cgImage: result, size: size),
-        forKey: key,
-        cost: pixelCost
-      )
-    }
-    return result
-  }
-
-  private static func blurred(_ image: CGImage, radius: CGFloat) -> CGImage? {
-    let input = CIImage(cgImage: image)
-    let output = input
-      .clampedToExtent()
-      .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
-      .cropped(to: input.extent)
-    return blurContext.createCGImage(output, from: input.extent)
-  }
-
-  private static func maskRects(
-    layout: LyricsTextLayout,
-    syllables: [LyricsSyllableTiming],
-    height: CGFloat
-  )
-    -> [[CGRect]] {
-    syllables.map { syllable in
-      layout.rects(for: syllable.range).map { rect in
-        CGRect(
-          x: rect.minX,
-          y: height - rect.maxY,
-          width: max(rect.width, 1),
-          height: max(rect.height, 1)
-        )
-      }
-    }
-  }
-}
-
-// MARK: - LyricsPaneBackgroundView
-
-/// Opaque inspector surface following the window appearance: warm grey in light mode,
-/// graphite in dark mode (matches the left sidebar surface).
-@MainActor
-private final class LyricsPaneBackgroundView: NSView {
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.contentsGravity = .resize
-    refresh()
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(refresh),
-      name: .macAppearanceChanged,
-      object: nil
-    )
-  }
-
-  required init?(coder: NSCoder) {
-    nil
-  }
-
-  deinit { NotificationCenter.default.removeObserver(self) }
-
-  static var paneColor: NSColor {
-    NSColor(name: nil) { appearance in
-      var resolved = MacTheme.sidebarBackgroundColor
-      appearance.performAsCurrentDrawingAppearance {
-        resolved = MacTheme.sidebarBackgroundColor.usingColorSpace(.sRGB)
-          ?? MacTheme.sidebarBackgroundColor
-      }
-      return resolved
-    }
-  }
-
-  @objc private func refresh() {
-    let appearance = window?.effectiveAppearance ?? NSApp.effectiveAppearance
-    var resolved = Self.paneColor.cgColor
-    appearance.performAsCurrentDrawingAppearance {
-      resolved = Self.paneColor.cgColor
-    }
-    layer?.backgroundColor = resolved
-    needsDisplay = true
-  }
-
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    refresh()
-  }
-
-  override func viewDidChangeEffectiveAppearance() {
-    super.viewDidChangeEffectiveAppearance()
-    refresh()
-  }
-
-  override func draw(_ dirtyRect: NSRect) {
-    Self.paneColor.setFill()
-    dirtyRect.fill()
-  }
-}
-
-// MARK: - QueueSidebarViewController
-
-/// Right-hand Queue inspector pane for the main window, styled after Apple Music's
-/// macOS sidebar Up Next / History column (adapts to Light & Dark modes on the
-/// same `LyricsPaneBackgroundView` surface as the Lyrics sidebar).
-@MainActor
-final class QueueSidebarViewController: NSViewController, NSTableViewDataSource,
-  NSTableViewDelegate, MusicPlayable {
-  private enum Row {
-    case sectionHeader(String)
-    case track(AbstractPlayable, PlayerIndex)
-  }
-
-  private let headerTitleLabel = NSTextField(labelWithString: L10n.tr("Next in Queue"))
-  private let clearButton = NSButton()
-  private let headerDivider = NSView()
-  private let scrollView = NSScrollView()
-  private let tableView = NSTableView()
-  private let emptyLabel = NSTextField(labelWithString: L10n.tr("No items in queue"))
-
-  private var rows: [Row] = []
-  private var isPaneVisible = false
-
-  private let trackCellID = NSUserInterfaceItemIdentifier("sidebarQueueTrackCell")
-  private let headerCellID = NSUserInterfaceItemIdentifier("sidebarQueueHeaderCell")
-  private let columnID = NSUserInterfaceItemIdentifier("sidebarQueueColumn")
-
-  private var player: PlayerFacade { FmusicKit.shared.player }
-  private var storage: PersistentStorage { FmusicKit.shared.storage }
-
-  override func loadView() {
-    let root = LyricsPaneBackgroundView(
-      frame: NSRect(x: 0, y: 0, width: 260, height: 730)
-    )
-
-    headerTitleLabel.font = .systemFont(ofSize: 15, weight: .bold)
-    headerTitleLabel.textColor = .labelColor
-    headerTitleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-    clearButton.title = L10n.tr("Clear")
-    clearButton.isBordered = false
-    clearButton.font = .systemFont(ofSize: 13, weight: .medium)
-    clearButton.contentTintColor = MacTheme.accentColor
-    clearButton.target = self
-    clearButton.action = #selector(clearQueuePressed)
-    clearButton.translatesAutoresizingMaskIntoConstraints = false
-
-    headerDivider.wantsLayer = true
-    headerDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
-    headerDivider.translatesAutoresizingMaskIntoConstraints = false
-
-    let column = NSTableColumn(identifier: columnID)
-    column.resizingMask = .autoresizingMask
-    tableView.addTableColumn(column)
-    tableView.headerView = nil
-    tableView.backgroundColor = .clear
-    tableView.style = .plain
-    tableView.selectionHighlightStyle = .none
-    tableView.intercellSpacing = .zero
-    tableView.focusRingType = .none
-    tableView.dataSource = self
-    tableView.delegate = self
-    tableView.target = self
-    tableView.action = #selector(rowClicked)
-    tableView.doubleAction = #selector(rowClicked)
-
-    scrollView.documentView = tableView
-    scrollView.drawsBackground = false
-    scrollView.hasVerticalScroller = true
-    scrollView.autohidesScrollers = true
-    scrollView.scrollerStyle = .overlay
-    scrollView.translatesAutoresizingMaskIntoConstraints = false
-
-    emptyLabel.font = .systemFont(ofSize: 13, weight: .medium)
-    emptyLabel.textColor = .secondaryLabelColor
-    emptyLabel.alignment = .center
-    emptyLabel.translatesAutoresizingMaskIntoConstraints = false
-
-    root.addSubview(headerTitleLabel)
-    root.addSubview(clearButton)
-    root.addSubview(headerDivider)
-    root.addSubview(scrollView)
-    root.addSubview(emptyLabel)
-
-    NSLayoutConstraint.activate([
-      headerTitleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-      headerTitleLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
-
-      clearButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-      clearButton.centerYAnchor.constraint(equalTo: headerTitleLabel.centerYAnchor),
-
-      headerDivider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-      headerDivider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-      headerDivider.topAnchor.constraint(equalTo: headerTitleLabel.bottomAnchor, constant: 12),
-      headerDivider.heightAnchor.constraint(equalToConstant: 1),
-
-      scrollView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: 4),
-      scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-      scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-      scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-
-      emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-      emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
-    ])
-
-    self.view = root
-  }
-
-  override func viewDidLoad() {
-    super.viewDidLoad()
-    player.addNotifier(notifier: self)
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(themeOrAppearanceChanged),
-      name: .macThemeColorChanged,
-      object: nil
-    )
-    NotificationCenter.default.addObserver(
-      self,
-      selector: #selector(themeOrAppearanceChanged),
-      name: .macAppearanceChanged,
-      object: nil
-    )
-    reload()
-  }
-
-  deinit {
-    NotificationCenter.default.removeObserver(self)
-  }
-
-  func setPaneVisible(_ visible: Bool) {
-    isPaneVisible = visible
-    if visible {
-      reload()
-    }
-  }
-
-  @objc
-  private func themeOrAppearanceChanged() {
-    clearButton.contentTintColor = MacTheme.accentColor
-    headerDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
-    tableView.reloadData()
-  }
-
-  func reload() {
-    clearButton.contentTintColor = MacTheme.accentColor
-    headerDivider.layer?.backgroundColor = NSColor.separatorColor.cgColor
-
-    var newRows: [Row] = []
-    let userQueue = player.getAllUserQueueItems()
-    let nextQueue = player.getAllNextQueueItems()
-    let prevQueue = player.getAllPrevQueueItems()
-
-    if !userQueue.isEmpty {
-      for (index, playable) in userQueue.enumerated() {
-        newRows.append(.track(playable, PlayerIndex(queueType: .user, index: index)))
-      }
-    }
-    if !nextQueue.isEmpty {
-      if !userQueue.isEmpty {
-        newRows.append(.sectionHeader(L10n.tr("Next from: %@", player.contextName)))
-      }
-      for (index, playable) in nextQueue.enumerated() {
-        newRows.append(.track(playable, PlayerIndex(queueType: .next, index: index)))
-      }
-    }
-    if !prevQueue.isEmpty {
-      if !newRows.isEmpty {
-        newRows.append(.sectionHeader(L10n.tr("Previous")))
-      }
-      for (index, playable) in prevQueue.enumerated().reversed() {
-        newRows.append(.track(playable, PlayerIndex(queueType: .prev, index: index)))
-      }
-    }
-
-    let hasUpNext = !userQueue.isEmpty || !nextQueue.isEmpty
-    headerTitleLabel.stringValue = hasUpNext
-      ? L10n.tr("Next in Queue")
-      : (prevQueue.isEmpty ? L10n.tr("Next in Queue") : L10n.tr("Previous"))
-    clearButton.isHidden = !hasUpNext
-
-    rows = newRows
-    tableView.reloadData()
-    emptyLabel.isHidden = !rows.isEmpty
-    scrollView.isHidden = rows.isEmpty
-  }
-
-  @objc
-  private func clearQueuePressed() {
-    player.clearUserQueue()
-    player.clearContextQueue()
-    reload()
-  }
-
-  @objc
-  private func rowClicked() {
-    let row = tableView.clickedRow
-    guard row >= 0, row < rows.count, case .track(_, let playerIndex) = rows[row] else {
-      return
-    }
-    player.play(playerIndex: playerIndex)
-  }
-
-  private func showRowMenu(for row: Int, relativeTo anchor: NSView) {
-    guard row >= 0, row < rows.count, case .track(_, let playerIndex) = rows[row] else {
-      return
-    }
-    let menu = NSMenu()
-    let playItem = NSMenuItem(
-      title: L10n.tr("Play"),
-      action: #selector(menuPlayRow(_:)),
-      keyEquivalent: ""
-    )
-    playItem.target = self
-    playItem.tag = row
-    menu.addItem(playItem)
-    if playerIndex.queueType != .prev {
-      let removeItem = NSMenuItem(
-        title: L10n.tr("Remove"),
-        action: #selector(menuRemoveRow(_:)),
-        keyEquivalent: ""
-      )
-      removeItem.target = self
-      removeItem.tag = row
-      menu.addItem(removeItem)
-    }
-    menu.popUp(
-      positioning: nil,
-      at: NSPoint(x: anchor.bounds.midX, y: anchor.bounds.minY - 4),
-      in: anchor
-    )
-  }
-
-  @objc
-  private func menuPlayRow(_ sender: NSMenuItem) {
-    let row = sender.tag
-    guard row >= 0, row < rows.count, case .track(_, let playerIndex) = rows[row] else { return }
-    player.play(playerIndex: playerIndex)
-  }
-
-  @objc
-  private func menuRemoveRow(_ sender: NSMenuItem) {
-    let row = sender.tag
-    guard row >= 0, row < rows.count, case .track(_, let playerIndex) = rows[row] else { return }
-    player.removePlayable(at: playerIndex)
-    reload()
-  }
-
-  // MARK: - NSTableViewDataSource & Delegate
-
-  func numberOfRows(in tableView: NSTableView) -> Int {
-    rows.count
-  }
-
-  func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-    guard row < rows.count else { return 54 }
-    if case .sectionHeader = rows[row] { return 32 }
-    return 54
-  }
-
-  func tableView(
-    _ tableView: NSTableView,
-    viewFor tableColumn: NSTableColumn?,
-    row: Int
-  )
-    -> NSView? {
-    guard row < rows.count else { return nil }
-    switch rows[row] {
-    case .sectionHeader(let title):
-      let cell = tableView.makeView(withIdentifier: headerCellID, owner: self) as? NSTableCellView
-        ?? {
-          let view = NSTableCellView()
-          let label = NSTextField(labelWithString: "")
-          label.font = .systemFont(ofSize: 12, weight: .semibold)
-          label.textColor = .secondaryLabelColor
-          label.translatesAutoresizingMaskIntoConstraints = false
-          view.addSubview(label)
-          view.textField = label
-          NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            label.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4),
-          ])
-          return view
-        }()
-      cell.identifier = headerCellID
-      cell.textField?.stringValue = title
-      return cell
-
-    case .track(let playable, _):
-      let cell = tableView.makeView(withIdentifier: trackCellID, owner: self)
-        as? QueueSidebarRowView ?? QueueSidebarRowView()
-      cell.identifier = trackCellID
-      let setting = storage.settings.accounts.activeSetting.read
-      let artwork = ArtworkImageLoader.image(
-        for: playable,
-        themePreference: setting.themePreference,
-        artworkDisplayPreference: setting.artworkDisplayPreference,
-        maxPixelSize: 120
-      )
-      let albumName = playable.asSong?.album?.name ?? ""
-      let subtitle = albumName.isEmpty
-        ? playable.creatorName
-        : "\(playable.creatorName) — \(albumName)"
-      cell.configure(artwork: artwork, title: playable.title, subtitle: subtitle)
-      cell.onMore = { [weak self] anchor in
-        self?.showRowMenu(for: row, relativeTo: anchor)
-      }
-      return cell
-    }
-  }
-
-  // MARK: - MusicPlayable
-
-  func didStartPlayingFromBeginning() { if isPaneVisible { reload() } }
-  func didStartPlaying() { if isPaneVisible { reload() } }
-  func didPause() {}
-  func didStopPlaying() { if isPaneVisible { reload() } }
-  func didElapsedTimeChange() {}
-  func didLyricsTimeChange(time: CMTime) {}
-  func didPlaylistChange() { if isPaneVisible { reload() } }
-  func didArtworkChange() { if isPaneVisible { reload() } }
-  func didNowPlayingInfoChange() { if isPaneVisible { reload() } }
-  func didShuffleChange() { if isPaneVisible { reload() } }
-  func didRepeatChange() {}
-  func didPlaybackRateChange() {}
-}
-
-@MainActor
-private final class QueueSidebarRowView: NSTableCellView {
-  var onMore: ((NSView) -> Void)?
-
-  private let artworkView = NSImageView()
-  private let titleLabel = NSTextField(labelWithString: "")
-  private let subtitleLabel = NSTextField(labelWithString: "")
-  private let moreButton = NSButton()
-  private let divider = NSView()
-
-  override init(frame frameRect: NSRect) {
-    super.init(frame: frameRect)
-    wantsLayer = true
-    layer?.cornerRadius = 6
-
-    artworkView.imageScaling = .scaleProportionallyUpOrDown
-    artworkView.wantsLayer = true
-    artworkView.layer?.cornerRadius = 6
-    artworkView.layer?.masksToBounds = true
-    artworkView.translatesAutoresizingMaskIntoConstraints = false
-
-    titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-    titleLabel.textColor = .labelColor
-    titleLabel.lineBreakMode = .byTruncatingTail
-    titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-    subtitleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-    subtitleLabel.textColor = .secondaryLabelColor
-    subtitleLabel.lineBreakMode = .byTruncatingTail
-    subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-    moreButton.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)?
-      .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 12, weight: .medium))
-    moreButton.isBordered = false
-    moreButton.bezelStyle = .regularSquare
-    moreButton.imagePosition = .imageOnly
-    moreButton.contentTintColor = .secondaryLabelColor
-    moreButton.target = self
-    moreButton.action = #selector(morePressed)
-    moreButton.translatesAutoresizingMaskIntoConstraints = false
-
-    divider.wantsLayer = true
-    divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-    divider.translatesAutoresizingMaskIntoConstraints = false
-
-    addSubview(artworkView)
-    addSubview(titleLabel)
-    addSubview(subtitleLabel)
-    addSubview(moreButton)
-    addSubview(divider)
-
-    NSLayoutConstraint.activate([
-      artworkView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-      artworkView.centerYAnchor.constraint(equalTo: centerYAnchor),
-      artworkView.widthAnchor.constraint(equalToConstant: 38),
-      artworkView.heightAnchor.constraint(equalToConstant: 38),
-
-      titleLabel.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 10),
-      titleLabel.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -6),
-      titleLabel.bottomAnchor.constraint(equalTo: centerYAnchor, constant: -1),
-
-      subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-      subtitleLabel.trailingAnchor.constraint(equalTo: titleLabel.trailingAnchor),
-      subtitleLabel.topAnchor.constraint(equalTo: centerYAnchor, constant: 2),
-
-      moreButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-      moreButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-      moreButton.widthAnchor.constraint(equalToConstant: 24),
-      moreButton.heightAnchor.constraint(equalToConstant: 24),
-
-      divider.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-      divider.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-      divider.bottomAnchor.constraint(equalTo: bottomAnchor),
-      divider.heightAnchor.constraint(equalToConstant: 0.5),
-    ])
-  }
-
-  required init?(coder: NSCoder) {
-    nil
-  }
-
-  func configure(artwork: NSImage?, title: String, subtitle: String) {
-    artworkView.image = artwork
-    titleLabel.stringValue = title
-    subtitleLabel.stringValue = subtitle
-    divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-  }
-
-  @objc
-  private func morePressed() {
-    onMore?(moreButton)
-  }
-
-  private static weak var activeHoveredRow: QueueSidebarRowView?
-  private var isHovered = false
-
-  private func setHovered(_ hovered: Bool) {
-    if hovered {
-      if let previous = Self.activeHoveredRow, previous !== self {
-        previous.setHovered(false)
-      }
-      Self.activeHoveredRow = self
-    } else if Self.activeHoveredRow === self {
-      Self.activeHoveredRow = nil
-    }
-    guard isHovered != hovered else { return }
-    isHovered = hovered
-    layer?.backgroundColor = hovered
-      ? NSColor.labelColor.withAlphaComponent(0.06).cgColor
-      : NSColor.clear.cgColor
-    moreButton.contentTintColor = hovered ? .labelColor : .secondaryLabelColor
-  }
-
-  override func prepareForReuse() {
-    super.prepareForReuse()
-    setHovered(false)
-  }
-
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    if window == nil {
-      setHovered(false)
-    }
-  }
-
-  override func updateTrackingAreas() {
-    super.updateTrackingAreas()
-    trackingAreas.forEach(removeTrackingArea)
-    addTrackingArea(NSTrackingArea(
-      rect: .zero,
-      options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited],
-      owner: self,
-      userInfo: nil
-    ))
-    if isHovered {
-      guard let window, window.isKeyWindow else {
-        setHovered(false)
-        return
-      }
-      let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-      if !visibleRect.contains(point) {
-        setHovered(false)
-      }
-    }
-  }
-
-  override func mouseEntered(with event: NSEvent) {
-    setHovered(true)
-  }
-
-  override func mouseExited(with event: NSEvent) {
-    setHovered(false)
-  }
 }

@@ -33,7 +33,7 @@ public class Album: AbstractLibraryEntity {
   }
 
   override public func imagePath(setting: ArtworkDisplayPreference) -> String? {
-    super.imagePath(setting: setting)
+    chosenCover ?? super.imagePath(setting: setting)
   }
 
   public var identifier: String {

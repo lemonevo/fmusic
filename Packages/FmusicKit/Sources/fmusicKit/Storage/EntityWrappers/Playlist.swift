@@ -422,6 +422,21 @@ public class Playlist: Identifyable {
     library.saveContext()
   }
 
+  /// Remove queue entries in one ordered-set mutation. The caller saves both queue orders together.
+  func removeQueueItems(at indices: IndexSet) {
+    guard let first = indices.first else { return }
+    let items = managedObject.items
+    let removed = indices.map { items[$0] }
+    let seconds = removed.reduce(0) { $0 + Int($1.playable.combinedDuration) }
+    managedObject.removeFromItems(at: indices as NSIndexSet)
+    for item in removed { library.deletePlaylistItemMO(item: item) }
+    updateChangeDate()
+    updateDuration(byReducingDuration: seconds)
+    if first < Self.artworkItemMaxLookCount { updateArtworkItems() }
+  }
+
+  func saveQueueChanges() { library.saveContext() }
+
   public func remove(at index: Int) {
     guard index < managedObject.items.count else { return }
     let itemToBeRemovedMO = managedObject.items[index]

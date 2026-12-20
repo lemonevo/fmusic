@@ -23,6 +23,8 @@ import CoreData
 import Foundation
 
 extension ArtistMO {
+  @NSManaged public var creditedSongs: Set<SongMO>?
+
   @nonobjc
   public class func fetchRequest() -> NSFetchRequest<ArtistMO> {
     NSFetchRequest<ArtistMO>(entityName: "Artist")

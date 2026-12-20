@@ -9,7 +9,7 @@ import AVFoundation
 // MARK: - AudioEntryId
 
 public struct AudioEntryId: Equatable {
-  var unique = UUID()
+  public let unique = UUID()
   public var id: String
 }
 
@@ -70,6 +70,10 @@ class AudioEntry {
   }
 
   private let source: CoreAudioStreamSource
+
+  func installCapture(_ capture: StreamFileCapture?) {
+    (source as? RemoteAudioSource)?.capture = capture
+  }
   private let outputAudioFormat: AVAudioFormat
 
   init(source: CoreAudioStreamSource, entryId: AudioEntryId, outputAudioFormat: AVAudioFormat) {

@@ -21,19 +21,11 @@ import fmusicKit
 
 /// Layout metrics shared by the app icon grid and its cells.
 private enum AppIconGridMetrics {
-  /// Number of previews per row, matching the Catalyst settings section.
-  static let columnCount = 4
   static let cellWidth: CGFloat = 88
   static let cellSpacing: CGFloat = 12
   static let previewSize: CGFloat = 64
 }
 
-/// Grid of selectable app icon previews for the display settings page.
-///
-/// Pure AppKit counterpart of the Catalyst `AppIconSettingsSection`: the previews are
-/// grouped by icon family, four per row, and the selected icon is outlined with the app
-/// theme color. Selecting an icon hands its identifier to `handler`, which applies the
-/// change through `AppIconManager`.
 @MainActor
 final class AppIconPickerView: NSView {
   private let handler: (String) -> Void
@@ -94,58 +86,26 @@ final class AppIconPickerView: NSView {
   // MARK: - Content
 
   private func buildContent() {
-    let stack = NSStackView()
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.spacing = 18
-    stack.translatesAutoresizingMaskIntoConstraints = false
-
-    addSubview(stack)
+    let row = NSStackView()
+    row.orientation = .horizontal
+    row.alignment = .top
+    row.spacing = AppIconGridMetrics.cellSpacing
+    row.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(row)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: topAnchor, constant: 16),
-      stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-      stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
-      stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16),
+      row.topAnchor.constraint(equalTo: topAnchor),
+      row.bottomAnchor.constraint(equalTo: bottomAnchor),
+      row.centerXAnchor.constraint(equalTo: centerXAnchor),
+      row.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
     ])
-
-    for category in MacAppIconCategory.allCases {
-      let options = AppIconManager.options(in: category)
-      guard !options.isEmpty else { continue }
-
-      let headerLabel = NSTextField(labelWithString: category.title)
-      headerLabel.font = .systemFont(ofSize: MacTheme.secondaryFontSize, weight: .semibold)
-      headerLabel.textColor = .secondaryLabelColor
-      stack.addArrangedSubview(headerLabel)
-
-      let familyStack = NSStackView()
-      familyStack.orientation = .vertical
-      familyStack.alignment = .leading
-      familyStack.spacing = AppIconGridMetrics.cellSpacing
-
-      let columnCount = AppIconGridMetrics.columnCount
-      for start in stride(from: 0, to: options.count, by: columnCount) {
-        let rowOptions = options[start ..< min(start + columnCount, options.count)]
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .top
-        row.spacing = AppIconGridMetrics.cellSpacing
-
-        for option in rowOptions {
-          let cell = AppIconCellView(
-            option: option,
-            image: AppIconManager.previewImage(for: option),
-            selected: option.id == selectedID
-          )
-          cell.target = self
-          cell.action = #selector(cellClicked(_:))
-          cells.append(cell)
-          row.addArrangedSubview(cell)
-        }
-
-        familyStack.addArrangedSubview(row)
-      }
-
-      stack.addArrangedSubview(familyStack)
+    for option in MacAppIconOption.allCases {
+      let cell = AppIconCellView(
+        option: option, image: AppIconManager.previewImage(for: option), selected: option.id == selectedID
+      )
+      cell.target = self
+      cell.action = #selector(cellClicked(_:))
+      cells.append(cell)
+      row.addArrangedSubview(cell)
     }
   }
 }
@@ -169,7 +129,7 @@ private final class AppIconCellView: NSButton {
     translatesAutoresizingMaskIntoConstraints = false
     title = ""
     isBordered = false
-    focusRingType = .none
+    focusRingType = .exterior
     setButtonType(.momentaryChange)
     wantsLayer = true
     toolTip = option.localizedTitle
@@ -211,7 +171,7 @@ private final class AppIconCellView: NSButton {
       captionLabel.topAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: 8),
       captionLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
       captionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-      captionLabel.heightAnchor.constraint(equalToConstant: 30),
+      captionLabel.heightAnchor.constraint(greaterThanOrEqualToConstant: 16),
       captionLabel.bottomAnchor.constraint(equalTo: bottomAnchor),
     ])
 
@@ -231,7 +191,7 @@ private final class AppIconCellView: NSButton {
 
   func setSelected(_ selected: Bool) {
     isSelected = selected
-    previewContainer.layer?.borderWidth = selected ? 3 : 0
+    previewContainer.layer?.borderWidth = selected ? 2 : 0
     previewContainer.layer?.borderColor = selected ? resolvedAccentCGColor() : nil
     captionLabel.textColor = selected ? MacTheme.accentColor : .labelColor
     setAccessibilityValue(selected ? L10n.tr("Selected") : "")

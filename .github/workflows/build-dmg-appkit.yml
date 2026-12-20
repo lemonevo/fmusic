@@ -2,7 +2,7 @@ name: Build AppKit DMG
 
 on:
   push:
-    branches: [refactor/native-appkit-multiplatform]
+    branches: [main, refactor/native-appkit-multiplatform]
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,13 @@ jobs:
           sw_vers
           uname -m
 
+      - name: Verify source inventory
+        run: |
+          python3 BuildTools/release-source.py "$RUNNER_TEMP/fmusic-source"
+          (cd "$RUNNER_TEMP/fmusic-source" && shasum -a 256 -c SOURCE.sha256 > /dev/null)
+      - name: Test shared core
+        run: swift test --package-path Packages/FmusicKit --disable-automatic-resolution
+
       - name: Build AppKit (Release)
         run: |
           set -o pipefail
@@ -35,53 +42,25 @@ jobs:
             -scheme fmusic-macOS \
             -configuration Release \
             -destination 'platform=macOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            ARCHS=arm64 \
+            -disableAutomaticPackageResolution -skipPackageUpdates -derivedDataPath build \
+            CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
+            ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" \
             build
 
-      - name: Package DMG
+      - name: Verify and package test DMG
+        run: bash BuildTools/package-macos.sh build/Build/Products/Release/fmusic.app dist test
+
+      - name: Check mounted image and bundled resources
         run: |
-          set -euo pipefail
-          APP="build/Build/Products/Release/fmusic.app"
-          if [ ! -d "$APP" ]; then
-            echo "App bundle not found at $APP"
-            find build/Build/Products -maxdepth 2 -name "*.app" || true
-            exit 1
-          fi
-
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-            "$APP/Contents/Info.plist")
-          DMG="fmusic-appkit-${VERSION}-arm64.dmg"
-
-          # Ad-hoc sign with the app's real identifier so MediaRemote identifies it
-          # correctly and the downloaded bundle is not reported as damaged.
-          codesign --force --deep --sign - \
-            --identifier lol.levo.fmusic "$APP"
-          codesign --verify --deep --strict "$APP"
-
-          rm -rf dist
-          mkdir -p dist
-          cp -R "$APP" dist/
-          ln -s /Applications dist/Applications
-
-          hdiutil create \
-            -volname "fmusic (AppKit)" \
-            -srcfolder dist \
-            -ov -format UDZO "$DMG"
-          ls -lh "$DMG"
-          shasum -a 256 "$DMG" | tee "$DMG.sha256"
-
-          echo "DMG_PATH=$DMG" >> "$GITHUB_ENV"
+          number=$(plutil -extract CFBundleVersion raw fmusic-macOS/Info.plist)
+          bash BuildTools/verify-dmg.sh dist/*-universal-test.dmg "$number"
 
       - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
           name: fmusic-appkit-dmg
           path: |
-            ${{ env.DMG_PATH }}
-            ${{ env.DMG_PATH }}.sha256
+            dist/*-universal-test.dmg
+            dist/*-universal-test.dmg.sha256
           if-no-files-found: error
           retention-days: 14

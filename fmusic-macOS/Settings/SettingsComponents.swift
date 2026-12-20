@@ -102,16 +102,11 @@ final class SettingsSeparatorView: SettingsBackgroundView {
 /// One form row: a label (optionally with a secondary subtitle) and a trailing control.
 @MainActor
 final class SettingsRowView: NSView {
+  var settingTitle: String { titleLabel.stringValue }
   private let titleLabel = NSTextField(labelWithString: "")
   private let subtitleLabel = NSTextField(wrappingLabelWithString: "")
   private let labelStack = NSStackView()
   let control: NSView
-  private var controlTrailing: NSLayoutConstraint?
-  private var controlCenterY: NSLayoutConstraint?
-  private var controlTop: NSLayoutConstraint?
-  private var controlBottom: NSLayoutConstraint?
-  private var controlLeading: NSLayoutConstraint?
-
   init(title: String, subtitle: String? = nil, control: NSView) {
     self.control = control
     super.init(frame: .zero)
@@ -119,6 +114,7 @@ final class SettingsRowView: NSView {
     wantsLayer = true
 
     titleLabel.stringValue = title
+    titleLabel.toolTip = title
     titleLabel.font = MacTheme.bodyFont
     titleLabel.textColor = .labelColor
     titleLabel.lineBreakMode = .byTruncatingTail
@@ -141,11 +137,16 @@ final class SettingsRowView: NSView {
 
     control.translatesAutoresizingMaskIntoConstraints = false
     control.setContentHuggingPriority(.required, for: .horizontal)
-    control.setContentCompressionResistancePriority(.required, for: .horizontal)
+    if let value = control as? NSTextField, !value.isEditable {
+      value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+    } else {
+      control.setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
     addSubview(labelStack)
     addSubview(control)
 
-    let minimumHeight = heightAnchor.constraint(greaterThanOrEqualToConstant: 46)
+    let minimumHeight = heightAnchor.constraint(greaterThanOrEqualToConstant: 42)
     minimumHeight.priority = .required
 
     let trailing = control.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
@@ -156,12 +157,6 @@ final class SettingsRowView: NSView {
       greaterThanOrEqualTo: labelStack.trailingAnchor,
       constant: 16
     )
-    controlTrailing = trailing
-    controlCenterY = centerY
-    controlTop = top
-    controlBottom = bottom
-    controlLeading = leading
-
     NSLayoutConstraint.activate([
       minimumHeight,
 
@@ -172,36 +167,6 @@ final class SettingsRowView: NSView {
 
       trailing, centerY, top, bottom, leading,
     ])
-  }
-
-  /// Swaps in a freshly built control while keeping this row's position in the form.
-  func updateControl(from other: NSView) {
-    guard let replacement = (other as? SettingsRowView)?.control else { return }
-    NSLayoutConstraint.deactivate([
-      controlTrailing, controlCenterY, controlTop, controlBottom, controlLeading
-    ].compactMap { $0 })
-    control.removeFromSuperview()
-    replacement.removeFromSuperview()
-    addSubview(replacement)
-
-    let trailing = replacement.trailingAnchor.constraint(
-      equalTo: trailingAnchor, constant: -16
-    )
-    let centerY = replacement.centerYAnchor.constraint(equalTo: centerYAnchor)
-    let top = replacement.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 8)
-    let bottom = replacement.bottomAnchor.constraint(
-      lessThanOrEqualTo: bottomAnchor, constant: -8
-    )
-    let leading = replacement.leadingAnchor.constraint(
-      greaterThanOrEqualTo: labelStack.trailingAnchor,
-      constant: 16
-    )
-    controlTrailing = trailing
-    controlCenterY = centerY
-    controlTop = top
-    controlBottom = bottom
-    controlLeading = leading
-    NSLayoutConstraint.activate([trailing, centerY, top, bottom, leading])
   }
 
   required init?(coder: NSCoder) {

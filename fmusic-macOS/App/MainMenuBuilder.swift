@@ -175,6 +175,15 @@ enum MainMenuBuilder {
       action: #selector(NSText.selectAll(_:)),
       keyEquivalent: "a"
     )
+    menu.addItem(.separator())
+    let search = NSMenuItem(
+      title: L10n.tr("Search Library"),
+      action: #selector(AppDelegate.focusSearch(_:)),
+      keyEquivalent: "f"
+    )
+    search.target = appDelegate
+    menu.addItem(search)
+
     item.submenu = menu
     return item
   }
@@ -262,15 +271,13 @@ enum MainMenuBuilder {
 
   // MARK: - View
 
-  private static func viewMenu() -> NSMenuItem {
-    let item = NSMenuItem()
-    let menu = NSMenu(title: L10n.tr("View"))
-    menu.addItem(
-      withTitle: L10n.tr("Show Main Window"),
-      action: #selector(AppDelegate.showMainWindow(_:)),
-      keyEquivalent: "0"
-    ).target = appDelegate
+  private static weak var navigationMenu: NSMenu?
 
+  static func refreshSidebarShortcuts() {
+    guard let menu = navigationMenu else { return }
+    for item in menu.items where item.action == #selector(AppDelegate.selectSidebarSlot(_:)) {
+      menu.removeItem(item)
+    }
     // ⌘1…⌘9 jump to the sidebar entries like other native media/library apps.
     let menuItems = SidebarConfiguration.fixedItems + SidebarConfiguration.visibleItems()
     for (index, sidebarItem) in menuItems.enumerated() where index < 9 {
@@ -281,8 +288,21 @@ enum MainMenuBuilder {
       )
       nav.tag = index
       nav.target = appDelegate
-      menu.addItem(nav)
+      menu.insertItem(nav, at: index + 1)
     }
+  }
+
+  private static func viewMenu() -> NSMenuItem {
+    let item = NSMenuItem()
+    let menu = NSMenu(title: L10n.tr("View"))
+    menu.addItem(
+      withTitle: L10n.tr("Show Main Window"),
+      action: #selector(AppDelegate.showMainWindow(_:)),
+      keyEquivalent: "0"
+    ).target = appDelegate
+
+    navigationMenu = menu
+    refreshSidebarShortcuts()
     menu.addItem(.separator())
 
     let nowPlaying = NSMenuItem(
@@ -312,14 +332,6 @@ enum MainMenuBuilder {
     queue.keyEquivalentModifierMask = [.command, .shift]
     queue.target = appDelegate
     menu.addItem(queue)
-
-    let search = NSMenuItem(
-      title: L10n.tr("Search"),
-      action: #selector(AppDelegate.focusSearch(_:)),
-      keyEquivalent: "f"
-    )
-    search.target = appDelegate
-    menu.addItem(search)
 
     let sidebar = NSMenuItem(
       title: L10n.tr("Show Sidebar"),

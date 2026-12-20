@@ -10,10 +10,9 @@ import AppKit
 import fmusicKit
 
 @MainActor
-final class LibrarySettingsViewController: SettingsPageViewController {
-  private var refreshTimer: Timer?
-  private var countRows: [NSView] = []
-  private var progressRow: NSView?
+final class LibrarySettingsViewController: StatisticsSettingsPage {
+  private var displayedAccount: AccountInfo?
+  private var values: [NSTextField] = []
 
   init() {
     super.init(title: L10n.tr("Library"))
@@ -23,66 +22,39 @@ final class LibrarySettingsViewController: SettingsPageViewController {
     nil
   }
 
-  override func viewDidLoad() {
-    super.viewDidLoad()
-    refresh()
-    refreshTimer = Timer.scheduledTimer(
-      timeInterval: 1,
-      target: self,
-      selector: #selector(refresh),
-      userInfo: nil,
-      repeats: true
-    )
-  }
-
-  override func viewWillDisappear() {
-    super.viewWillDisappear()
-    refreshTimer?.invalidate()
-    refreshTimer = nil
-  }
-
-  @objc
-  private func refresh() {
-    let storage = SettingsStore.storage
-    guard let accountInfo = storage.settings.accounts.active else { return }
-    let account = storage.main.library.getAccount(info: accountInfo)
-    let library = storage.main.library
-
-    let playlists = library.getPlaylistCount(for: account)
-    let artists = library.getArtistCount(for: account)
-    let albums = library.getAlbumCount(for: account)
-    let songs = library.getSongCount(for: account)
-    let synced = library.getAlbumWithSyncedSongsCount(for: account)
-    let syncStatus = storage.settings.accounts
-      .getSetting(accountInfo).read.initialSyncCompletionStatus.description
-    let progress = albums < 1
-      ? "0.0%"
-      : String(format: "%.1f%%", Float(synced) * 100 / Float(albums))
-
-    let rows = [
-      makeValueRow(title: L10n.tr("Playlists"), value: "\(playlists)"),
-      makeValueRow(title: L10n.tr("Artists"), value: "\(artists)"),
-      makeValueRow(title: L10n.tr("Albums"), value: "\(albums)"),
-      makeValueRow(title: L10n.tr("Songs"), value: "\(songs)"),
-      makeValueRow(title: L10n.tr("Initial Sync"), value: syncStatus),
-    ]
-    let progressValue = makeValueRow(title: L10n.tr("Progress"), value: progress)
-
-    if countRows.isEmpty {
-      countRows = rows
-      progressRow = progressValue
-      addSection(header: L10n.tr("Library"), rows: rows)
-      addSection(header: L10n.tr("Background song sync"), rows: [progressValue])
+  override func buildForm() {
+    values.removeAll()
+    displayedAccount = SettingsStore.activeAccount
+    guard displayedAccount != nil else {
+      addSection(rows: [makeTextRow(L10n.tr("You aren't logged in yet."))])
       return
     }
-
-    // Preserve scroll position: swap just the value labels in the existing rows.
-    func update(_ row: NSView, with replacement: NSView) {
-      guard let existing = row as? SettingsRowView,
-            let fresh = replacement as? SettingsRowView else { return }
-      existing.updateControl(from: fresh)
+    let titles = ["Playlists", "Artists", "Albums", "Songs", "Initial Sync", "Progress"]
+    let rows = titles.map { title in
+      let label = makeValueLabel("—")
+      values.append(label)
+      return SettingsRowView(title: L10n.tr(title), control: label)
     }
-    zip(countRows, rows).forEach { update($0.0, with: $0.1) }
-    if let progressRow { update(progressRow, with: progressValue) }
+    addSection(rows: Array(rows.prefix(5)))
+    addSection(header: L10n.tr("Background song sync"), rows: [rows[5]])
+  }
+
+  override func readStatistics() async {
+    if displayedAccount != SettingsStore.activeAccount { reloadForm() }
+    guard let info = displayedAccount else { return }
+    let storage = SettingsStore.storage
+    guard let counts = try? await storage.async.performAndGet(body: { companion -> [String] in
+      let library = companion.library
+      guard let account = library.getAccount(ident: info.ident) else { return [] }
+      let albums = library.getAlbumCount(for: account)
+      let synced = library.getAlbumWithSyncedSongsCount(for: account)
+      let progress = albums < 1 ? "0.0%" : String(format: "%.1f%%", Float(synced) * 100 / Float(albums))
+      return [String(library.getPlaylistCount(for: account)), String(library.getArtistCount(for: account)),
+              String(albums), String(library.getSongCount(for: account)), progress]
+    }), !Task.isCancelled, SettingsStore.activeAccount == info, counts.count == 5 else { return }
+    let status = storage.settings.accounts.getSetting(info).read.initialSyncCompletionStatus.description
+    var metrics = counts
+    metrics.insert(status, at: 4)
+    for (label, value) in zip(values, metrics) { updateValue(label, value) }
   }
 }

@@ -157,7 +157,7 @@ final class AlbumTileItem: NSCollectionViewItem {
   static let reuseIdentifier = NSUserInterfaceItemIdentifier("AlbumTileItem")
 
   private let artworkShadowContainer = NSView()
-  private let artworkView = NSImageView()
+  private let artworkView = LibraryCoverView()
   private let titleLabel = NSTextField(labelWithString: "")
   private let artistLabel = NSTextField(labelWithString: "")
   private var trackingArea: NSTrackingArea?
@@ -285,7 +285,7 @@ final class AlbumTileItem: NSCollectionViewItem {
       layer.shadowOffset = CGSize(width: 0, height: -2)
       CATransaction.commit()
     }
-    artworkView.image = nil
+    artworkView.resetCover()
     titleLabel.stringValue = ""
     artistLabel.stringValue = ""
   }
@@ -296,7 +296,7 @@ final class AlbumTileItem: NSCollectionViewItem {
     let artistName = album.artist?.name ?? ""
     artistLabel.stringValue = artistName
     artistLabel.isHidden = artistName.isEmpty
-    artworkView.image = LibraryAppearance.artworkImage(for: album)
+    artworkView.display(album, maxPixelSize: 384)
     updateSelectionAppearance()
   }
 
@@ -400,10 +400,13 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
   private let subtitleLabel = NSTextField(labelWithString: "")
   private let emptyLabel = NSTextField(labelWithString: "")
 
+  @objc private func openHistory() { FavoriteSongsViewController.open(.history) }
+
   private var allAlbums: [Album] = []
   private(set) var albums: [Album] = []
   private var filterText = ""
   private var lastLayoutWidth: CGFloat = 0
+  private var reloadTask: Task<Void, Never>?
   private var reloadGeneration = 0
   private var storage: PersistentStorage { FmusicKit.shared.storage }
 
@@ -447,6 +450,26 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
     root.addSubview(subtitleLabel)
     root.addSubview(scrollView)
     root.addSubview(emptyLabel)
+    if self is RecentlyPlayedViewController {
+      let history = NSButton(title: "歌曲播放历史", target: self, action: #selector(openHistory))
+      history.bezelStyle = .rounded
+      history.translatesAutoresizingMaskIntoConstraints = false
+      root.addSubview(history)
+      NSLayoutConstraint.activate([
+        history.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
+        history.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+        titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: history.leadingAnchor, constant: -8),
+      ])
+    }
+    if self is AlbumsViewController {
+      favoritesButton.translatesAutoresizingMaskIntoConstraints = false
+      root.addSubview(favoritesButton)
+      NSLayoutConstraint.activate([
+        favoritesButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
+        favoritesButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+        titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: favoritesButton.leadingAnchor, constant: -12),
+      ])
+    }
 
     NSLayoutConstraint.activate([
       titleLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
@@ -551,6 +574,7 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
   @objc
   func reloadAlbums() {
     let storage = FmusicKit.shared.storage
+    reloadTask?.cancel()
     reloadGeneration += 1
     let generation = reloadGeneration
     guard let accountInfo = storage.settings.accounts.active else {
@@ -560,15 +584,14 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
     }
     let accountID = storage.main.library.getAccount(info: accountInfo).managedObject.objectID
 
-    Task { [weak self] in
-      guard let self else { return }
-      let objectIDs = try? await self.storage.async.performAndGet { [weak self] companion
+    reloadTask = Task { [weak self] in
+      let objectIDs = try? await storage.async.performAndGet { [weak self] companion
         -> [NSManagedObjectID] in
         guard let self else { return [] }
         let account = companion.library.getAccount(managedObjectId: accountID)
         return self.loadAlbumIDs(in: companion.library, account: account)
       }
-      guard generation == self.reloadGeneration,
+      guard let self, !Task.isCancelled, generation == self.reloadGeneration,
             self.storage.settings.accounts.active == accountInfo else { return }
       let context = self.storage.main.context
       self.allAlbums = (objectIDs ?? [])
@@ -578,12 +601,17 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
     }
   }
 
-  private func applyFilter() {
+  private lazy var favoritesButton = NSButton(
+    checkboxWithTitle: L10n.tr("Favorites Only"), target: self, action: #selector(applyFilter)
+  )
+
+  @objc private func applyFilter() {
+    let candidates = favoritesButton.state == .on ? allAlbums.filter { $0.isFavorite } : allAlbums
     let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
     if query.isEmpty {
-      albums = allAlbums
+      albums = candidates
     } else {
-      albums = allAlbums.filter { album in
+      albums = candidates.filter { album in
         album.name.localizedCaseInsensitiveContains(query)
           || (album.artist?.name.localizedCaseInsensitiveContains(query) ?? false)
       }
@@ -592,7 +620,8 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
     subtitleLabel.stringValue = albums.isEmpty
       ? ""
       : LibraryCountText.albums(albums.count)
-    emptyLabel.stringValue = emptyMessage
+    emptyLabel.stringValue = favoritesButton.state == .on
+      ? L10n.tr("No %@", L10n.tr("Favorite Albums")) : emptyMessage
     emptyLabel.isHidden = !albums.isEmpty
   }
 
@@ -639,7 +668,9 @@ class AlbumGridPageViewController: NSViewController, ContentSearchable {
     )
     rematchItem.target = self
     rematchItem.tag = indexPath.item
-    menu.addItem(rematchItem)
+    if albums[indexPath.item].chosenCover == nil { menu.addItem(rematchItem) }
+    LibraryMenu.addFavoriteAction(albums[indexPath.item], to: menu)
+    LibraryMenu.addCoverActions(albums[indexPath.item], to: menu)
     return menu
   }
 

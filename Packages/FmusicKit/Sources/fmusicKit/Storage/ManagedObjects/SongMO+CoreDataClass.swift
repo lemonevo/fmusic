@@ -40,7 +40,9 @@ extension SongMO: CoreDataIdentifyable {
     return NSCompoundPredicate(andPredicateWithSubpredicates: searchWords.map { searchWord in
       NSCompoundPredicate(orPredicateWithSubpredicates: [
         NSPredicate(format: "%K contains[cd] %@", #keyPath(SongMO.title), searchWord),
+        NSPredicate(format: "%K contains[cd] %@", #keyPath(SongMO.artistDisplay), searchWord),
         NSPredicate(format: "%K contains[cd] %@", #keyPath(SongMO.artist.name), searchWord),
+        NSPredicate(format: "%K contains[cd] %@", #keyPath(SongMO.album.name), searchWord),
       ])
     })
   }

@@ -30,7 +30,7 @@ final class QueueViewController: NSViewController, MusicPlayable {
   private let titleLabel = NSTextField(labelWithString: L10n.tr("Queue"))
   private let contextLabel = NSTextField(labelWithString: "")
 
-  private let artworkView = NSImageView()
+  private let artworkView = LibraryCoverView()
   private let songTitleLabel = NSTextField(labelWithString: L10n.tr("No music playing"))
   private let artistLabel = NSTextField(labelWithString: "")
   private let albumLabel = NSTextField(labelWithString: "")
@@ -303,6 +303,7 @@ final class QueueViewController: NSViewController, MusicPlayable {
   }
 
   private func refreshInfo() {
+    lyricsPane.syncPlayback()
     songTitleLabel.stringValue = player.currentlyPlaying?.title ?? L10n.tr("No music playing")
     artistLabel.stringValue = player.currentlyPlaying?.creatorName ?? ""
     albumLabel.stringValue = player.currentlyPlaying?.asSong?.album?.name ?? ""
@@ -310,15 +311,7 @@ final class QueueViewController: NSViewController, MusicPlayable {
   }
 
   private func refreshArtwork() {
-    let setting = storage.settings.accounts.activeSetting.read
-    if let playable = player.currentlyPlaying {
-      artworkView.image = LMLibraryArtwork.image(for: playable, setting: setting)
-    } else {
-      artworkView.image = ArtworkImageLoader.generatedImage(
-        theme: setting.themePreference,
-        artworkType: .song
-      )
-    }
+    artworkView.display(player.currentlyPlaying, maxPixelSize: 512)
   }
 
   private func refreshPlaybackState() {
@@ -406,7 +399,7 @@ final class QueueViewController: NSViewController, MusicPlayable {
     updateProgress()
   }
 
-  func didLyricsTimeChange(time: CMTime) {}
+  func didLyricsTimeChange(time: CMTime) { lyricsPane.syncPlayback(at: time.seconds) }
 
   func didPlaylistChange() {
     refreshInfo()

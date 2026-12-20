@@ -34,6 +34,12 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
   private let tableView = InteractiveTableView()
   private let scrollView = NSScrollView()
 
+  private var isPresented = false
+  private var reloadTask: Task<Void, Never>?
+  private var progressTimer: Timer?
+  private let pause = NSButton()
+  private let retry = NSButton()
+  private let filter = NSSegmentedControl(labels: ["离线", "缓存"], trackingMode: .selectOne, target: nil, action: nil)
   private var songs: [Song] = []
   private var reloadGeneration = 0
   private var isRemovingDownloads = false
@@ -82,9 +88,23 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
     scrollView.drawsBackground = false
     scrollView.translatesAutoresizingMaskIntoConstraints = false
 
+    filter.selectedSegment = 0
+    filter.target = self
+    filter.action = #selector(reloadSongs)
+    pause.target = self
+    pause.action = #selector(toggleOffline)
+    retry.title = "失败详情"
+    retry.target = self
+    retry.action = #selector(retryOffline)
+    let controls = NSStackView(views: [filter, pause, retry])
+    controls.translatesAutoresizingMaskIntoConstraints = false
+    root.addSubview(controls)
     root.addSubview(titleLabel)
+    controls.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 14).isActive = true
+    controls.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor).isActive = true
     root.addSubview(countLabel)
     root.addSubview(removeDownloadsButton)
+    controls.trailingAnchor.constraint(lessThanOrEqualTo: removeDownloadsButton.leadingAnchor, constant: -8).isActive = true
     root.addSubview(scrollView)
     root.addSubview(emptyLabel)
 
@@ -119,6 +139,8 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
 
   override func viewDidLoad() {
     super.viewDidLoad()
+    NotificationCenter.default.addObserver(self, selector: #selector(reloadSongs),
+                                           name: OfflineDownloads.changed, object: nil)
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(reloadSongs),
@@ -144,6 +166,40 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
       object: nil
     )
     reloadSongs()
+  }
+
+  override func viewDidAppear() {
+    super.viewDidAppear()
+    isPresented = true
+    NotificationCenter.default.addObserver(self, selector: #selector(refreshTransfer),
+                                           name: NSWindow.didDeminiaturizeNotification, object: view.window)
+    refreshTransfer()
+  }
+
+  override func viewDidDisappear() {
+    isPresented = false
+    NotificationCenter.default.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: nil)
+    progressTimer?.invalidate()
+    progressTimer = nil
+    super.viewDidDisappear()
+  }
+
+  @objc private func refreshTransfer() {
+    let queue = OfflineDownloads.shared
+    guard isPresented, view.window?.isMiniaturized == false, queue.hasWork, !queue.paused else {
+      progressTimer?.invalidate()
+      progressTimer = nil
+      return
+    }
+    if let fraction = queue.fraction { pause.title = "暂停 · \(Int(fraction * 100))%" }
+    if progressTimer == nil {
+      progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+        guard let self else { timer.invalidate(); return }
+        MainActor.assumeIsolated {
+          self.refreshTransfer()
+        }
+      }
+    }
   }
 
   override func viewDidLayout() {
@@ -173,6 +229,7 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
   }
 
   deinit {
+    reloadTask?.cancel()
     NotificationCenter.default.removeObserver(self)
   }
 
@@ -270,6 +327,12 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
     menu.addItem(revealItem)
     menu.addItem(.separator())
     let selectedIDs = selectedSongIDs
+    let selected = songs.filter { selectedIDs.contains($0.objectID) }
+    if !selected.isEmpty, selected.allSatisfy({ !$0.isSavedOffline && $0.id.hasPrefix("webdav_song_") }) {
+      LibraryMenu.addAction("保留离线副本", to: menu) {
+        OfflineDownloads.shared.enqueue(selected)
+      }
+    }
     let removeItem = NSMenuItem(
       title: L10n.tr(selectedIDs.count > 1 ? "Remove Downloads" : "Remove Download"),
       action: #selector(menuRemoveDownloads(_:)),
@@ -287,9 +350,27 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
 
   // MARK: - Data
 
+  @objc private func toggleOffline() { OfflineDownloads.shared.togglePause() }
+
+  @objc private func retryOffline() {
+    let alert = NSAlert()
+    alert.messageText = "离线下载失败"
+    alert.informativeText = String(OfflineDownloads.shared.errors.prefix(700))
+    alert.addButton(withTitle: "重试失败项")
+    alert.addButton(withTitle: "取消")
+    if alert.runModal() == .alertFirstButtonReturn { OfflineDownloads.shared.retry() }
+  }
+
   @objc
   private func reloadSongs() {
     let storage = FmusicKit.shared.storage
+    let queue = OfflineDownloads.shared
+    pause.isHidden = !queue.hasWork
+    pause.title = queue.paused ? "继续" : "暂停"
+    retry.isHidden = !queue.hasFailures
+    refreshTransfer()
+    let offline = filter.selectedSegment == 0
+    reloadTask?.cancel()
     reloadGeneration += 1
     let generation = reloadGeneration
     guard let accountInfo = storage.settings.accounts.active else {
@@ -302,30 +383,29 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
       return
     }
     let accountID = storage.main.library.getAccount(info: accountInfo).managedObject.objectID
-    Task { [weak self] in
-      guard let self else { return }
+    reloadTask = Task { [weak self] in
       let ids = try? await storage.async.performAndGet { companion
         -> [NSManagedObjectID] in
         let account = companion.library.getAccount(managedObjectId: accountID)
-        return companion.library.getCachedSongs(for: account).map(\.managedObject.objectID)
+        return companion.library.getCachedSongs(for: account).filter { $0.isSavedOffline == offline }.map(\.managedObject.objectID)
       }
-      guard generation == self.reloadGeneration,
+      guard let self, !Task.isCancelled, generation == self.reloadGeneration,
             storage.settings.accounts.active == accountInfo else { return }
       let context = storage.main.context
+      if self.songs.map(\.objectID) != ids { self.tableView.deselectAll(nil) }
       self.songs = (ids ?? [])
         .compactMap { context.object(with: $0) as? SongMO }
         .compactMap { Song(managedObject: $0) }
       var infoParts = [LibraryCountText.songs(self.songs.count)]
-      let cacheSize = CacheFileManager.shared.getPlayableCacheSize(for: accountInfo)
+      let cacheSize = self.songs.reduce(Int64(0)) { $0 + Int64($1.size) }
       if cacheSize > 0 {
         infoParts.append(cacheSize.asByteString)
       }
-      self.countLabel.stringValue = self.songs.isEmpty
-        ? ""
-        : infoParts.joined(separator: " · ")
+      if !queue.status.isEmpty { infoParts.append(queue.status) }
+      self.countLabel.stringValue = infoParts.joined(separator: " · ")
       self.tableView.reloadData()
       self.updateRemoveDownloadsButton()
-      self.emptyLabel.stringValue = L10n.tr("No %@", L10n.tr("Downloads"))
+      self.emptyLabel.stringValue = offline ? "在歌曲、专辑或歌单上右键选择离线下载" : "暂无播放缓存"
       self.emptyLabel.isHidden = !self.songs.isEmpty
     }
   }
@@ -396,6 +476,15 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
 
   private func removeDownloads(with ids: [NSManagedObjectID]) {
     guard !ids.isEmpty, !isRemovingDownloads else { return }
+    let removingOffline = songs.contains { $0.isSavedOffline && ids.contains($0.objectID) }
+    if removingOffline {
+      let alert = NSAlert()
+      alert.messageText = "移除 \(ids.count) 首歌曲的离线副本？"
+      alert.informativeText = "只移除本机副本，保留服务器上的原始文件。"
+      alert.addButton(withTitle: "取消")
+      alert.addButton(withTitle: "移除").hasDestructiveAction = true
+      guard alert.runModal() == .alertSecondButtonReturn else { return }
+    }
     isRemovingDownloads = true
     updateRemoveDownloadsButton()
     let storage = FmusicKit.shared.storage
@@ -412,7 +501,9 @@ final class DownloadsViewController: NSViewController, NSTableViewDataSource,
             guard let song = try companion.context.existingObject(with: id) as? SongMO else {
               continue
             }
-            companion.library.deleteCache(ofPlayable: Song(managedObject: song))
+            let playable = Song(managedObject: song)
+            guard playable.isSavedOffline == removingOffline else { continue }
+            try companion.library.scheduleCacheRemoval(of: playable)
           }
         }
       } catch {

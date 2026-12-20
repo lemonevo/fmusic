@@ -80,6 +80,7 @@ final class WebDAVServerApi: BackendApi, @unchecked Sendable {
     components?.user = nil
     components?.password = nil
     components?.query = nil
+    components?.fragment = nil
     return CleansedURL(urlString: components?.string ?? "")
   }
 

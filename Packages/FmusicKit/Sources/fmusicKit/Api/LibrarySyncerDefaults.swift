@@ -9,6 +9,7 @@
 //
 
 import Foundation
+import NaturalLanguage
 
 /// File based library sources have no server side catalogue: everything is
 /// already stored in Core Data after indexing. These defaults keep the
@@ -130,11 +131,51 @@ enum LyricsTextParser {
 /// Reads sidecar lyric files in any supported format. KRC ships as a binary
 /// `krc1` + XOR + zlib container, QRC as UTF-8/hex text, LRC/YRC as text.
 enum LyricsSidecarReader {
-  static func text(from data: Data) -> String? {
-    if data.starts(with: Data("krc1".utf8)) {
-      return KRCFileParser.decrypt(data)
+  static func read(_ url: URL) throws -> String {
+    guard let value = text(from: try Data(contentsOf: url, options: .mappedIfSafe)) else {
+      throw CocoaError(.fileReadCorruptFile)
     }
-    return String(data: data, encoding: .utf8)
+    return value
+  }
+
+  static func text(from data: Data) -> String? {
+    guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else { return nil }
+    if data.starts(with: "krc1".utf8) { return KRCFileParser.decrypt(data) }
+    func decode(_ encoding: String.Encoding) -> String? {
+      guard var text = String(data: data, encoding: encoding) else { return nil }
+      if text.unicodeScalars.first?.value == 0xFEFF { text.removeFirst() }
+      guard !text.unicodeScalars.contains(where: {
+        ($0.value < 32 && ![9,10,13].contains($0.value)) || $0.value == 0xFFFD
+      }), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+      return text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+    }
+    if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) {
+      return data.count.isMultiple(of: 2) ? decode(.utf16) : nil
+    }
+    if data.contains(0) {
+      // BOM-less UTF-16 timed text has a consistent zero byte lane in its ASCII timestamps.
+      guard data.count.isMultiple(of: 2) else { return nil }
+      var zero = [0, 0]
+      for (i, byte) in data.prefix(1024).enumerated() where byte == 0 { zero[i % 2] += 1 }
+      guard max(zero[0], zero[1]) >= 3, max(zero[0], zero[1]) > 2 * min(zero[0], zero[1]) else { return nil }
+      return decode(zero[0] > zero[1] ? .utf16BigEndian : .utf16LittleEndian)
+    }
+    if let utf8 = decode(.utf8) { return utf8 }
+    func legacy(_ codec: CFStringEncodings) -> String? {
+      decode(.init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(codec.rawValue))))
+    }
+    let gb = legacy(.GB_18030_2000)
+    let big = legacy(.big5)
+    guard let gb, let big, gb != big else { return gb ?? big }
+    // Both byte sets overlap. Score only the lyric text, ignoring ASCII timing tags.
+    func confidence(_ value: String, _ language: NLLanguage) -> Double {
+      let sample = value.unicodeScalars.prefix(4096).filter { $0.value > 127 }
+      let recognizer = NLLanguageRecognizer()
+      recognizer.processString(String(String.UnicodeScalarView(sample)))
+      let penalty = sample.filter { (0xE000...0xF8FF).contains($0.value) }.count
+      return (recognizer.languageHypotheses(withMaximum: 6)[language] ?? 0) - Double(penalty)
+    }
+    return confidence(big, .traditionalChinese) > confidence(gb, .simplifiedChinese) ? big : gb
   }
 }
 
@@ -308,7 +349,7 @@ enum LRCFileParser {
        ),
        let valueRange = Range(match.range(at: 1), in: content),
        let value = Int(content[valueRange]) {
-      offsetMs = value
+      if (-86_400_000...86_400_000).contains(value) { offsetMs = value }
     }
 
     for rawLine in content.components(separatedBy: .newlines) {
@@ -334,7 +375,7 @@ enum LRCFileParser {
         guard let minutesRange = Range(match.range(at: 1), in: remaining),
               let secondsRange = Range(match.range(at: 2), in: remaining),
               let minutes = Int(remaining[minutesRange]),
-              let seconds = Int(remaining[secondsRange])
+              let seconds = Int(remaining[secondsRange]), seconds < 60
         else { break }
         var milliseconds = 0
         if let fractionRange = Range(match.range(at: 3), in: remaining),

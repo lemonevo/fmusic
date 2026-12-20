@@ -37,6 +37,8 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
 
   /// Whether the sidebar is in its "编辑 / 完成" configuration mode.
   private var isEditingSidebar = false
+  private var isRestoringSelection = false
+  private var activeItem: SidebarItem = .home
 
   /// Index of the first configurable row (the editable block starts here).
   private var editableStartIndex: Int {
@@ -52,8 +54,19 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
   }
 
   private func rebuildRows() {
-    var result: [Row] = [.item(.search), .item(.home), .section(L10n.tr("Library"))]
-    for item in configuredItems {
+    var result = SidebarConfiguration.fixedItems.map(Row.item)
+    let items = configuredItems
+    let personal: Set<SidebarItem> = [
+      .favoriteSongs, .recentlyPlayed, .downloads, .playlists, .favoriteAlbums, .favoriteArtists,
+    ]
+    let split = items.firstIndex(where: personal.contains).flatMap { index in
+      !isEditingSidebar && items[index...].allSatisfy(personal.contains) ? index : nil
+    }
+    if !items.isEmpty, split != 0 { result.append(.section(L10n.tr("Library"))) }
+    for (index, item) in items.enumerated() {
+      if index == split {
+        result.append(.section(L10n.tr("My Music")))
+      }
       result.append(isEditingSidebar ? .editable(item) : .item(item))
     }
     rows = result
@@ -173,9 +186,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
       editButton.content = .title(L10n.tr("Done"))
       tableView.selectionHighlightStyle = .none
     }
-    rebuildRows()
-    tableView.reloadData()
-    selectRow(for: .home)
+    restoreRows()
+    NotificationCenter.default.addObserver(self, selector: #selector(accountChanged),
+                                           name: LoginViewController.importChanged, object: nil)
     updateAccountFooter()
     NotificationCenter.default.addObserver(
       self,
@@ -202,37 +215,23 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     isEditingSidebar.toggle()
     editButton.content = .title(L10n.tr(isEditingSidebar ? "Done" : "Edit"))
     tableView.selectionHighlightStyle = isEditingSidebar ? .none : .regular
-    let selected = currentSelectedItem()
-    rebuildRows()
-    tableView.reloadData()
-    if isEditingSidebar {
-      if let selected { selectRow(for: selected) }
-    } else if let selected, selected != .search, selected != .home,
-              !SidebarConfiguration.isVisible(selected) {
-      // The page the user was on just got hidden: fall back to Home.
-      selectRow(for: .home)
-    } else if let selected {
-      selectRow(for: selected)
-    }
+    let fallback = !isEditingSidebar && !SidebarConfiguration.isVisible(activeItem)
+    if fallback { activeItem = .home }
+    restoreRows()
+    if fallback { onSelectionChanged?(.home) }
   }
 
-  /// Toggles visibility of a configurable item without changing the selection.
+  private func restoreRows() {
+    isRestoringSelection = true
+    defer { isRestoringSelection = false }
+    rebuildRows()
+    tableView.reloadData()
+    selectRow(for: activeItem)
+  }
+
   private func toggleVisibility(_ item: SidebarItem) {
-    let nowVisible = !SidebarConfiguration.isVisible(item)
-    SidebarConfiguration.setVisible(item, isVisible: nowVisible)
-    let selected = currentSelectedItem()
-    rebuildRows()
-    tableView.reloadData()
-    if let selected { selectRow(for: selected) }
-  }
-
-  private func currentSelectedItem() -> SidebarItem? {
-    let row = tableView.selectedRow
-    guard row >= 0, row < rows.count else { return nil }
-    switch rows[row] {
-    case .item(let item), .editable(let item): return item
-    case .section: return nil
-    }
+    SidebarConfiguration.setVisible(item, isVisible: !SidebarConfiguration.isVisible(item))
+    restoreRows()
   }
 
   private func sidebarPressed() {
@@ -288,7 +287,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     let accountInfo = storage.settings.accounts.active
     let name = accountInfo
       .flatMap { storage.settings.accounts.getSetting($0).read.loginCredentials?.username } ?? "—"
-    accountLabel.stringValue = name
+    let progress = accountInfo.flatMap { LoginViewController.importStatus[$0] }
+    accountLabel.stringValue = progress ?? name
+    accountLabel.toolTip = progress.map { name + " · " + $0 }
     accountAvatar.displayName = name
     if let accountInfo {
       accountAvatar.color = storage.settings.accounts.getSetting(accountInfo).read.themePreference
@@ -306,11 +307,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
   @objc
   private func themeColorChanged() {
     updateAccountFooter()
-    let selected = currentSelectedItem()
-    tableView.reloadData()
-    if let selected {
-      selectRow(for: selected)
-    }
+    restoreRows()
   }
 
   @objc
@@ -321,6 +318,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
   // MARK: - Selection
 
   func select(item: SidebarItem) {
+    activeItem = item
+    isRestoringSelection = true
+    defer { isRestoringSelection = false }
     selectRow(for: item)
   }
 
@@ -437,8 +437,7 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     guard sourceIndex >= 0, sourceIndex < count else { return false }
 
     SidebarConfiguration.moveItem(from: sourceIndex, to: targetIndex)
-    rebuildRows()
-    tableView.reloadData()
+    restoreRows()
     return true
   }
 
@@ -448,8 +447,9 @@ final class SidebarViewController: NSViewController, NSTableViewDataSource, NSTa
     let row = tableView.selectedRow
     guard row >= 0, row < rows.count else { return }
     // Edit mode is a configuration surface: selecting rows must not navigate.
-    guard !isEditingSidebar else { return }
+    guard !isEditingSidebar, !isRestoringSelection else { return }
     if case .item(let item) = rows[row] {
+      activeItem = item
       onSelectionChanged?(item)
     }
   }

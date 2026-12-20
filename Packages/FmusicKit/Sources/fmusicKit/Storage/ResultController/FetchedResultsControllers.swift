@@ -590,13 +590,13 @@ public class ArtistSongsItemsFetchedResultsController: BasicFetchedResultsContro
     case .all, .favorites:
       fetchRequest.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
         SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
-        coreDataCompanion.library.getFetchPredicate(forArtist: artist),
+        coreDataCompanion.library.songCreditPredicate(artist),
       ])
     case .albumArtists:
       fetchRequest.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
         NSCompoundPredicate(andPredicateWithSubpredicates: [
           SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
-          coreDataCompanion.library.getFetchPredicate(forArtist: artist),
+          coreDataCompanion.library.songCreditPredicate(artist),
         ]),
         NSCompoundPredicate(andPredicateWithSubpredicates: [
           SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
@@ -621,7 +621,7 @@ public class ArtistSongsItemsFetchedResultsController: BasicFetchedResultsContro
       case .all, .favorites:
         predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
           SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
-          coreDataCompanion.library.getFetchPredicate(forArtist: artist),
+          coreDataCompanion.library.songCreditPredicate(artist),
           SongMO.getIdentifierBasedSearchPredicate(searchText: searchText),
           coreDataCompanion.library.getFetchPredicate(onlyCachedSongs: onlyCachedSongs),
         ])
@@ -629,7 +629,7 @@ public class ArtistSongsItemsFetchedResultsController: BasicFetchedResultsContro
         predicate = NSCompoundPredicate(orPredicateWithSubpredicates: [
           NSCompoundPredicate(andPredicateWithSubpredicates: [
             SongMO.excludeServerDeleteUncachedSongsFetchPredicate,
-            coreDataCompanion.library.getFetchPredicate(forArtist: artist),
+            coreDataCompanion.library.songCreditPredicate(artist),
             SongMO.getIdentifierBasedSearchPredicate(searchText: searchText),
             coreDataCompanion.library.getFetchPredicate(onlyCachedSongs: onlyCachedSongs),
           ]),

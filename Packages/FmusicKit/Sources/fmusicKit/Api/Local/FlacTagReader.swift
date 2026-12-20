@@ -10,22 +10,6 @@
 
 import Foundation
 
-// MARK: - FlacTags
-
-struct FlacTags: Sendable {
-  var title: String?
-  var artist: String?
-  var album: String?
-  var albumArtist: String?
-  var genre: String?
-  var year: Int?
-  var track: Int?
-  var disc: Int?
-  var lyrics: String?
-  var duration: Int?
-  var picture: Data?
-}
-
 // MARK: - FlacTagReader
 
 /// Minimal FLAC metadata reader for STREAMINFO, VORBIS_COMMENT and PICTURE blocks.
@@ -35,7 +19,7 @@ enum FlacTagReader {
   private static let marker = Data("fLaC".utf8)
   private static let maximumMetadataSize = 64 * 1024 * 1024
 
-  static func read(url: URL) -> FlacTags? {
+  static func read(url: URL) -> AudioTags? {
     guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
     defer { try? handle.close() }
 
@@ -43,7 +27,8 @@ enum FlacTagReader {
           fileMarker == marker
     else { return nil }
 
-    var tags = FlacTags()
+    var tags = AudioTags()
+    var hasFront = false
     var readBytes = 0
 
     while let header = try? handle.read(upToCount: 4), header.count == 4 {
@@ -63,8 +48,10 @@ enum FlacTagReader {
       case 4:
         parseVorbisComments(body, into: &tags)
       case 6:
-        if tags.picture == nil {
-          tags.picture = parsePicture(body)
+        if !hasFront, let image = parsePicture(body), (image.front || tags.picture == nil),
+           ArtworkImageEncoder.isDecodable(image.data) {
+          tags.picture = image.data
+          hasFront = image.front
         }
       default:
         break
@@ -75,7 +62,7 @@ enum FlacTagReader {
     return tags
   }
 
-  private static func parseStreamInfo(_ data: Data, into tags: inout FlacTags) {
+  private static func parseStreamInfo(_ data: Data, into tags: inout AudioTags) {
     guard data.count >= 18 else { return }
     let sampleRate = (Int(data[10]) << 12) | (Int(data[11]) << 4) | (Int(data[12]) >> 4)
     var totalSamples = Int(data[13] & 0x0F) << 32
@@ -87,7 +74,7 @@ enum FlacTagReader {
     tags.duration = Int((Double(totalSamples) / Double(sampleRate)).rounded())
   }
 
-  private static func parseVorbisComments(_ data: Data, into tags: inout FlacTags) {
+  private static func parseVorbisComments(_ data: Data, into tags: inout AudioTags) {
     var offset = 0
     guard let vendorLength: UInt32 = readUInt32LE(data, offset: &offset) else { return }
     guard skip(Int(vendorLength), in: data, offset: &offset) else { return }
@@ -108,15 +95,20 @@ enum FlacTagReader {
     }
   }
 
-  private static func apply(key: String, value: String, into tags: inout FlacTags) {
+  private static func apply(key: String, value: String, into tags: inout AudioTags) {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
 
     switch key {
+    case "replaygain_track_gain":
+      let number = trimmed.lowercased().hasSuffix("db") ? String(trimmed.dropLast(2)) : trimmed
+      if let value = Float(number.trimmingCharacters(in: .whitespaces)), (-60...20).contains(value) {
+        tags.replayGain = value
+      }
     case "title":
       tags.title = tags.title ?? trimmed
     case "artist":
-      tags.artist = tags.artist ?? trimmed
+      tags.artist = tags.artist.map { $0 + "\0" + trimmed } ?? trimmed
     case "album":
       tags.album = tags.album ?? trimmed
     case "album artist", "albumartist":
@@ -142,7 +134,7 @@ enum FlacTagReader {
     }
   }
 
-  private static func parsePicture(_ data: Data) -> Data? {
+  private static func parsePicture(_ data: Data) -> (front: Bool, data: Data)? {
     var offset = 0
     guard let pictureType: UInt32 = readUInt32BE(data, offset: &offset),
           let mimeLength: UInt32 = readUInt32BE(data, offset: &offset),
@@ -155,8 +147,7 @@ enum FlacTagReader {
           let end = offsetSafe(offset, Int(pictureLength), in: data)
     else { return nil }
     // 3 == front cover; fall back to any picture block if no front cover exists.
-    _ = pictureType
-    return Data(data[offset ..< end])
+    return (pictureType == 3, Data(data[offset ..< end]))
   }
 
   private static func readUInt32BE(_ data: Data, offset: inout Int) -> UInt32? {

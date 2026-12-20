@@ -182,7 +182,7 @@ final class QueueSectionView: NSView, NSTableViewDataSource, NSTableViewDelegate
   }
 
   private func makeMenu(for row: Int) -> NSMenu? {
-    guard row >= 0, row < rows.count, case .track = rows[row] else { return nil }
+    guard row >= 0, row < rows.count, case .track(_, let playerIndex) = rows[row] else { return nil }
     let menu = NSMenu()
     let playItem = NSMenuItem(
       title: L10n.tr("Play"),
@@ -192,6 +192,7 @@ final class QueueSectionView: NSView, NSTableViewDataSource, NSTableViewDelegate
     playItem.target = self
     playItem.tag = row
     menu.addItem(playItem)
+    LibraryMenu.addMoveNext(playerIndex, to: menu)
     let removeItem = NSMenuItem(
       title: L10n.tr("Remove"),
       action: #selector(menuRemoveSelected),
@@ -327,19 +328,17 @@ final class QueueSectionView: NSView, NSTableViewDataSource, NSTableViewDelegate
         LMPlayableRowCellView ?? LMPlayableRowCellView()
       cell.identifier = Column.item
       cell.configure(
-        image: LMLibraryArtwork.image(for: playable, setting: librarySetting),
+        image: nil,
         title: playable.title,
         subtitle: playable.creatorName,
         trailing: ClockTime(timeInSeconds: playable.duration).asShortString(),
-        artworkSize: 30
+        artworkSize: 30,
+        playable: playable
       )
       return cell
     }
   }
 
-  private var librarySetting: AccountSetting {
-    FmusicKit.shared.storage.settings.accounts.activeSetting.read
-  }
 
   // MARK: - MusicPlayable
 

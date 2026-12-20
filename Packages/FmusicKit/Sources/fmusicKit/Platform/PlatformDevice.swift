@@ -33,6 +33,9 @@ public enum PlatformIdiom: Sendable {
   case mac
   case other
 
+  #if canImport(UIKit)
+  @MainActor
+  #endif
   public static var current: PlatformIdiom {
     #if canImport(UIKit)
       #if targetEnvironment(macCatalyst)
@@ -53,6 +56,9 @@ public enum PlatformIdiom: Sendable {
   }
 
   /// The default number of columns for the album grid on this device class.
+  #if canImport(UIKit)
+  @MainActor
+  #endif
   public static var defaultAlbumGridSize: Int {
     current == .pad ? 4 : 3
   }
@@ -70,6 +76,9 @@ public struct PlatformDeviceInfo: Sendable {
     self.systemVersion = systemVersion
   }
 
+  #if canImport(UIKit)
+  @MainActor
+  #endif
   public static var current: PlatformDeviceInfo {
     #if canImport(UIKit)
       let device = UIDevice.current

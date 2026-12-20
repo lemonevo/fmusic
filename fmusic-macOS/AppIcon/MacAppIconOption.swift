@@ -16,157 +16,55 @@
 //  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 
-import Foundation
+import AppKit
 import fmusicKit
 
-/// The icon families offered by the app icon picker.
-///
-/// Mirrors the Catalyst `AppIconCategory` enum in
-/// `fmusic/SwiftUI/Settings/Display/AppIcon/AppIconCategory.swift`.
-enum MacAppIconCategory: String, CaseIterable, Sendable {
-  case fmusic
-  case music
+enum MacAppIconOption: String, CaseIterable, Identifiable, Sendable {
+  case waveform = "Waveform"
+  case vinyl = "Vinyl"
 
-  /// Localized family title (English key, translated at display time like the Catalyst app).
-  var title: String {
-    switch self {
-    case .fmusic: L10n.tr("fmusic")
-    case .music: L10n.tr("Music")
+  var id: String { rawValue }
+  var localizedTitle: String { L10n.tr(rawValue) }
+
+  func image() -> NSImage {
+    NSImage(size: NSSize(width: 512, height: 512), flipped: false) { rect in
+      NSGraphicsContext.saveGraphicsState()
+      defer { NSGraphicsContext.restoreGraphicsState() }
+      let transform = NSAffineTransform()
+      transform.scaleX(by: rect.width / 100, yBy: rect.height / 100)
+      transform.concat()
+      func color(_ hex: Int) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 255) / 255,
+                blue: CGFloat(hex & 255) / 255, alpha: 1)
+      }
+      func disc(_ radius: CGFloat) -> NSBezierPath {
+        NSBezierPath(ovalIn: NSRect(x: 50 - radius, y: 50 - radius, width: 2 * radius, height: 2 * radius))
+      }
+      let tile = NSBezierPath(roundedRect: NSRect(x: 9, y: 9, width: 82, height: 82), xRadius: 19, yRadius: 19)
+      let palette = self == .vinyl ? [0xffedc7, 0xff9966] : [0x394793, 0x10132e]
+      NSGradient(colors: palette.map(color))?.draw(in: tile, angle: -65)
+      if self == .vinyl {
+        NSGradient(colors: [0x191825, 0x514958, 0x171522, 0x383544, 0x11101c].map(color))?
+          .draw(in: disc(32), angle: 35)
+        NSColor.white.withAlphaComponent(0.15).setStroke()
+        for radius: CGFloat in [17, 20, 23, 26, 29] {
+          let groove = disc(radius)
+          groove.lineWidth = 0.55
+          groove.stroke()
+        }
+        color(0xff604c).setFill()
+        disc(12).fill()
+        color(0xffedc7).setFill()
+        disc(4).fill()
+      } else {
+        let heights: [CGFloat] = [13, 32, 53, 24, 41, 20, 10]
+        for (i, height) in heights.enumerated() {
+          let bar = NSRect(x: 20 + CGFloat(i) * 9, y: 50 - height / 2, width: 6, height: height)
+          NSGradient(starting: color(0x56dffd), ending: color(0xb3ffde))?
+            .draw(in: NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3), angle: 90)
+        }
+      }
+      return true
     }
   }
-}
-
-/// One selectable app icon.
-///
-/// The macOS counterpart of the Catalyst `AppIconOption` catalogue in
-/// `fmusic/SwiftUI/Settings/Display/AppIcon/AppIconOption.swift` (that file is not part of
-/// the macOS target). Keep this list, the `fmusic/Assets/*.icon` bundles and the imagesets
-/// in `fmusic/Assets/AppIconPreviews.xcassets` in sync when icons are added or renamed.
-struct MacAppIconOption: Identifiable, Sendable {
-  /// English title key, localized when it is displayed.
-  let title: String
-  /// Name of the bundled alternate icon; `nil` selects the default app icon.
-  let iconName: String?
-  /// Name of the preview image in `AppIconPreviews.xcassets`.
-  let previewName: String
-  let category: MacAppIconCategory
-
-  /// Identifier used for the default (bundled) icon.
-  static let defaultID = "Default"
-
-  var id: String { iconName ?? Self.defaultID }
-
-  var localizedTitle: String { L10n.tr(title) }
-
-  /// Same order and identifiers as `AppIconOption.all` in the Catalyst app.
-  static let all: [MacAppIconOption] = [
-    MacAppIconOption(
-      title: "Default",
-      iconName: nil,
-      previewName: "fmusicAppIconPreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Teal",
-      iconName: "fmusicTeal",
-      previewName: "fmusicTealPreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Green",
-      iconName: "fmusicGreen",
-      previewName: "fmusicGreenPreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Yellow",
-      iconName: "fmusicYellow",
-      previewName: "fmusicYellowPreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Orange",
-      iconName: "fmusicOrange",
-      previewName: "fmusicOrangePreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Red",
-      iconName: "fmusicRed",
-      previewName: "fmusicRedPreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Pink",
-      iconName: "fmusicPink",
-      previewName: "fmusicPinkPreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Purple",
-      iconName: "fmusicPurple",
-      previewName: "fmusicPurplePreview",
-      category: .fmusic
-    ),
-    MacAppIconOption(
-      title: "Music Blue",
-      iconName: "fmusicMusicBlue",
-      previewName: "fmusicMusicBluePreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Teal",
-      iconName: "fmusicMusicTeal",
-      previewName: "fmusicMusicTealPreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Green",
-      iconName: "fmusicMusicGreen",
-      previewName: "fmusicMusicGreenPreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Yellow",
-      iconName: "fmusicMusicYellow",
-      previewName: "fmusicMusicYellowPreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Orange",
-      iconName: "fmusicMusicOrange",
-      previewName: "fmusicMusicOrangePreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Red",
-      iconName: "fmusicMusicRed",
-      previewName: "fmusicMusicRedPreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Pink",
-      iconName: "fmusicMusicPink",
-      previewName: "fmusicMusicPinkPreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Purple",
-      iconName: "fmusicMusicPurple",
-      previewName: "fmusicMusicPurplePreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Single",
-      iconName: "fmusicMusicSingle",
-      previewName: "fmusicMusicSinglePreview",
-      category: .music
-    ),
-    MacAppIconOption(
-      title: "Music Single Gradient",
-      iconName: "fmusicMusicSingleGradient",
-      previewName: "fmusicMusicSingleGradientPreview",
-      category: .music
-    ),
-  ]
 }

@@ -250,7 +250,7 @@ final class LyricsSearchPreviewPane: NSView {
   private static func metaText(for result: OnlineLyricsSearchResult) -> String {
     var parts = [result.artist, result.album]
       .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    if let duration = durationText(result.duration) {
+    if let duration = MediaDurationFormatter.text(milliseconds: result.duration) {
       parts.append(duration)
     }
     parts.append(result.sourceName)
@@ -268,11 +268,6 @@ final class LyricsSearchPreviewPane: NSView {
     return parts.joined(separator: " · ")
   }
 
-  private static func durationText(_ milliseconds: Int) -> String? {
-    guard milliseconds > 0 else { return nil }
-    let seconds = milliseconds / 1_000
-    return String(format: "%d:%02d", seconds / 60, seconds % 60)
-  }
 
   private static func attributedLyrics(_ match: OnlineLyricsMatch) -> NSAttributedString {
     let paragraph = NSMutableParagraphStyle()
@@ -281,6 +276,13 @@ final class LyricsSearchPreviewPane: NSView {
 
     let output = NSMutableAttributedString()
     for line in match.lines {
+      if let ms = line.startMilliseconds {
+        let time = String(format: "%02d:%02d.%02d  ", ms / 60000, ms / 1000 % 60, ms / 10 % 100)
+        output.append(NSAttributedString(string: time, attributes: [
+          .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+          .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+      }
       let isTranslation = line.isTranslation
       output.append(NSAttributedString(
         string: line.text + "\n",

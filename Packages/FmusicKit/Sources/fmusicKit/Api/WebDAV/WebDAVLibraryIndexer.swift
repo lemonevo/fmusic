@@ -21,6 +21,7 @@ private struct WebDAVFileItem: Sendable {
   let albumID: String
   let title: String
   let artistName: String
+  let albumArtistName: String?
   let albumName: String
   let genreName: String?
   let year: Int
@@ -28,8 +29,12 @@ private struct WebDAVFileItem: Sendable {
   let duration: Int
   let size: Int
   let bitrate: Int
+  let replayGain: Float
   let contentType: String
-  var artwork: Data?
+  var stagedArtwork: URL?
+  var artwork: Data? {
+    stagedArtwork.flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+  }
   let lyrics: String?
   let addedDate: Date
 }
@@ -42,11 +47,12 @@ extension WebDAVFileItem: FileSourceMediaItem {
   var idScope: String { "webdav" }
 }
 
-// MARK: - ExistingFileInfo
+// MARK: - WebDAVExistingFileInfo
 
-private struct ExistingFileInfo: Sendable {
+struct WebDAVExistingFileInfo: Sendable {
   let size: Int
   let lastModified: Date
+  var missingArtwork = false
 }
 
 // MARK: - WebDAVLibraryIndexer
@@ -56,15 +62,9 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
   nonisolated private static let audioExtensions: Set<String> = [
     "flac", "mp3", "m4a", "mp4", "aac", "wav", "aiff", "aif", "ogg", "oga", "opus",
   ]
-  nonisolated private static let coverFileNames = [
-    "cover.jpg", "cover.jpeg", "cover.png",
-    "folder.jpg", "folder.jpeg", "folder.png",
-    "front.jpg", "front.jpeg", "front.png",
-  ]
-  nonisolated private static let metadataHeadBytes = 2 * 1024 * 1024
   nonisolated private static let maximumEntryCount = 100_000
   /// Bump when indexing or metadata parsing changes so unchanged files are re-read once.
-  nonisolated private static let indexVersion = 6
+  nonisolated private static let indexVersion = 8
   nonisolated private static let metadataFetchConcurrency = 6
 
   private let accountObjectId: NSManagedObjectID
@@ -84,19 +84,29 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
   /// new indexer instance cannot launch a second overlapping WebDAV sync for the same account.
   private static var activeIndexTasks = [AccountInfo: Task<(), Error>]()
 
+  static func cancelIndexing(for account: AccountInfo) {
+    activeIndexTasks[account]?.cancel()
+  }
+
   func syncInitial(statusNotifyier: SyncCallbacks?) async throws {
+    try Task.checkCancellation()
     if let existingTask = Self.activeIndexTasks[accountInfo] {
       try await existingTask.value
+      try Task.checkCancellation()
       return
     }
     let accountInfo = accountInfo
-    let indexTask = Task { [weak self] in
-      guard let self else { return }
+    let indexTask = Task {
       try await performIndexing(statusNotifyier: statusNotifyier)
     }
     Self.activeIndexTasks[accountInfo] = indexTask
     defer { Self.activeIndexTasks.removeValue(forKey: accountInfo) }
-    try await indexTask.value
+    try await withTaskCancellationHandler {
+      try await indexTask.value
+      try Task.checkCancellation()
+    } onCancel: {
+      indexTask.cancel()
+    }
   }
 
   func requestSimilarSongs(song: Song, count: Int) async throws -> [Song] {
@@ -104,166 +114,268 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
     return storage.main.library.getSimilarSongs(for: account, to: song, count: count)
   }
 
+  private nonisolated static func catalog(_ entries: [WebDAVEntry]) async
+    -> (files: [String: WebDAVEntry], audio: [WebDAVEntry]) {
+    var files = [String: WebDAVEntry]()
+    for entry in entries where !entry.isDirectory { files[entry.relativePath] = entry }
+    return (files, files.values.filter { audioExtensions.contains($0.fileExtension) })
+  }
+
   private func performIndexing(statusNotifyier: SyncCallbacks?) async throws {
+    try Task.checkCancellation()
     let syncStart = Date()
     guard let credentials,
           let baseURL = URL(string: credentials.activeBackendServerUrl)
     else { throw WebDAVError.invalidBaseURL }
     let client = WebDAVClient(baseURL: baseURL, credentials: credentials)
 
-    os_log("WebDAV indexing started: %s", log: log, type: .info, baseURL.absoluteString)
-    let entries = try await Self.enumerate(client: client, limit: Self.maximumEntryCount)
-    let reachedEntryLimit = entries.count >= Self.maximumEntryCount
-    let filesByPath = Dictionary(
-      entries.filter { !$0.isDirectory }.map { ($0.relativePath, $0) },
-      uniquingKeysWith: { first, _ in first }
-    )
-    let audioFiles = entries
-      .filter { !$0.isDirectory && Self.audioExtensions.contains($0.fileExtension) }
-      .sorted { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
-
-    statusNotifyier?.notifySyncStarted(ofType: .song, totalCount: audioFiles.count)
-
+    os_log("WebDAV indexing started", log: log, type: .info)
+    let cacheFileManager = CacheFileManager.shared
+    let indexURL = cacheFileManager.getOrCreateAbsoluteAccountDirectory(for: accountInfo)?
+      .appendingPathComponent("webdav-index-v1.plist")
+    let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: staging) }
+    let initial = (statusNotifyier as? LibrarySyncProgressBridge)?.batchSaved != nil
+    let resumeURL = indexURL?.deletingLastPathComponent().appendingPathComponent("import-webdav-v8.plist")
+    let resume = initial ? await Task.detached { WebDAVScanIndex.load(from: resumeURL) }.value : WebDAVScanIndex()
     let accountObjectId = accountObjectId
     let accountInfo = accountInfo
-    let isIncremental = storage.settings.accounts.getSetting(accountInfo).read
-      .libraryIndexVersion == Self.indexVersion
-    let existingFiles: [String: ExistingFileInfo]
-    if isIncremental {
-      existingFiles = try await storage.async.performAndGet { asyncCompanion in
-        let account = asyncCompanion.library.getAccount(managedObjectId: accountObjectId)
-        var result = [String: ExistingFileInfo]()
-        for song in asyncCompanion.library.getSongs(for: account) {
-          guard let url = song.url, let addedDate = song.addedDate else { continue }
-          result[url] = ExistingFileInfo(size: song.size, lastModified: addedDate)
-        }
-        return result
-      }
-    } else {
-      existingFiles = [:]
-    }
-
-    var filesToRead = [WebDAVEntry]()
-    filesToRead.reserveCapacity(audioFiles.count)
-    for file in audioFiles {
-      if let existing = existingFiles[file.relativePath],
-         existing.size == file.size,
-         let lastModified = file.lastModified,
-         abs(existing.lastModified.timeIntervalSince(lastModified)) < 1 {
-        statusNotifyier?.notifyParsedObject(ofType: .song)
-      } else {
-        filesToRead.append(file)
-      }
-    }
-    os_log(
-      "WebDAV index: %d unchanged, %d to read (incremental: %d, existing: %d)",
-      log: log,
-      type: .info,
-      audioFiles.count - filesToRead.count,
-      filesToRead.count,
-      isIncremental ? 1 : 0,
-      existingFiles.count
-    )
-
-    var coverDataByDirectory = [String: Data]()
-    for directory in Set(filesToRead.map(\.directoryPath)) {
-      if let cover = await Self.fetchCover(
-        directory: directory,
-        filesByPath: filesByPath,
-        client: client
-      ) {
-        coverDataByDirectory[directory] = cover
-      }
-    }
-
-    var items = [WebDAVFileItem]()
-    items.reserveCapacity(filesToRead.count)
-    var artworkAlbumIDs = Set<String>()
-    let coverDataSnapshot = coverDataByDirectory
-    let filesByPathSnapshot = filesByPath
-    var start = 0
-    while start < filesToRead.count {
-      let end = min(start + Self.metadataFetchConcurrency, filesToRead.count)
-      let batch = Array(filesToRead[start ..< end])
-      let baseIndex = start
-      let results = await withTaskGroup(
-        of: (Int, WebDAVFileItem?).self
-      ) { group -> [(Int, WebDAVFileItem?)] in
-        for (offset, file) in batch.enumerated() {
-          group.addTask {
-            let item = await Self.read(
-              entry: file,
-              filesByPath: filesByPathSnapshot,
-              coverData: coverDataSnapshot[file.directoryPath],
-              client: client
-            )
-            return (baseIndex + offset, item)
+    let previousVersion = storage.settings.accounts.getSetting(accountInfo).read.libraryIndexVersion
+    let (existingFiles, knownPaths) = try await storage.async.performAndGet { asyncCompanion in
+      let account = asyncCompanion.library.getAccount(managedObjectId: accountObjectId)
+      var result = [String: WebDAVExistingFileInfo]()
+      var missingByAlbum = [String: Bool]()
+      var paths = Set<String>()
+      for song in asyncCompanion.library.getSongs(for: account) {
+        guard song.id.hasPrefix("webdav_song_"), let path = song.url else { continue }
+        if !song.isSavedOffline { paths.insert(path) }
+        // Re-read legacy album-only covers once to recover independent embedded artwork.
+        guard resume.audio[path] != nil || previousVersion == Self.indexVersion
+        else { continue }
+        guard song.album?.id.hasPrefix("webdav_album_v2_") == true,
+              let url = song.url, let addedDate = song.addedDate else { continue }
+        guard let album = song.album else { continue }
+        if missingByAlbum[album.id] == nil {
+          if album.chosenCover != nil { missingByAlbum[album.id] = false }
+          else {
+            missingByAlbum[album.id] = album.artwork?.imagePath.map {
+              !FileManager.default.fileExists(atPath: $0)
+            } ?? false
           }
         }
-        var collected = [(Int, WebDAVFileItem?)]()
-        collected.reserveCapacity(batch.count)
-        for await result in group { collected.append(result) }
-        return collected.sorted { $0.0 < $1.0 }
+        result[url] = WebDAVExistingFileInfo(
+          size: song.size, lastModified: addedDate, missingArtwork: missingByAlbum[album.id] == true
+        )
       }
-      for (_, result) in results {
-        guard var item = result else {
-          statusNotifyier?.notifyParsedObject(ofType: .song)
+      return (result, paths)
+    }
+
+    var checkpoint = resume
+    var preview = [String: WebDAVEntry]()
+    var previewDone = !initial || !knownPaths.isEmpty || !existingFiles.isEmpty || !resume.audio.isEmpty
+    var previewSaved = false
+    let (entries, reachedEntryLimit) = try await Self.enumerate(client: client, limit: Self.maximumEntryCount) { response in
+      guard !previewDone else { return }
+      for file in response where !file.isDirectory && Self.audioExtensions.contains(file.fileExtension) {
+        preview[file.relativePath] = file
+        if preview.count == 6 { break }
+      }
+      guard preview.count == 6 else { return }
+      previewDone = true
+      let sample = Array(preview.values)
+      let results = await Self.readBatch(sample, baseIndex: 0, attachments: nil, staging: staging, client: client)
+      let tracks = results.compactMap { $0.1 }
+      guard tracks.count == sample.count else { return }
+      var first = InitialImportBatches()
+      try await first.flush(tracks, hasMore: true, callbacks: statusNotifyier, storage: self.storage,
+                            id: accountObjectId, info: accountInfo)
+      guard first.saved > 0 else { return }
+      previewSaved = true
+      for track in tracks {
+        checkpoint.audio[track.remotePath] = preview[track.remotePath].map(WebDAVScanIndex.Version.init)
+        if track.stagedArtwork != nil { checkpoint.embeddedCovers.insert(track.remotePath) }
+      }
+      try await checkpoint.persist(at: resumeURL)
+    }
+    try Task.checkCancellation()
+    let (filesByPath, audioFiles) = await Self.catalog(entries)
+    statusNotifyier?.notifySyncStarted(ofType: .song, totalCount: audioFiles.count)
+    var existing = existingFiles
+    if previewSaved {
+      for (path, file) in preview where checkpoint.audio[path] != nil {
+        existing[path] = WebDAVExistingFileInfo(size: file.size, lastModified: file.lastModified ?? .distantPast)
+      }
+    }
+    let plan = try await Self.planScan(
+      audioFiles, files: filesByPath, existing: existing, indexURL: indexURL, checkpoint: checkpoint,
+      client: client, staging: staging, complete: !reachedEntryLimit
+    )
+    try Task.checkCancellation()
+    var report = WebDAVReport()
+    report.partialRetry = WebDAVReport.retry != nil
+    report.failures = plan.attachments.failures
+    report.truncated = reachedEntryLimit
+    report.lyrics = plan.attachments.lyrics.count
+    report.covers = plan.attachments.covers.count
+    let filesToRead = plan.audio
+    let previewCount = previewSaved ? preview.keys.filter { !plan.needsRead.contains($0) }.count : 0
+    report.added += previewCount
+    report.skipped = max(0, audioFiles.count - filesToRead.count - previewCount)
+    statusNotifyier?.notifyParsedObjects(ofType: .song, count: audioFiles.count - filesToRead.count)
+    os_log(
+      "WebDAV index: %d unchanged, %d audio reads, %d lyrics, %d covers, %d failed attachments",
+      log: log, type: .info, audioFiles.count - filesToRead.count, filesToRead.count,
+      plan.attachments.lyrics.count, plan.attachments.covers.count, plan.attachments.failed
+    )
+
+    if WebDAVReport.retry == nil, filesToRead.isEmpty, !plan.attachments.changed, plan.attachments.failed == 0,
+       !reachedEntryLimit, !audioFiles.isEmpty, existingFiles.count == audioFiles.count,
+       plan.previous.audio.count == audioFiles.count, plan.previous.complete,
+       audioFiles.allSatisfy({ plan.previous.audio[$0.relativePath] != nil }) {
+      try Task.checkCancellation()
+      report.save(accountInfo)
+      Task { @MainActor [accountInfo] in
+        await MetadataBackfillService.shared.backfill(accountInfo: accountInfo)
+      }
+      return
+    }
+
+    var batches = InitialImportBatches()
+    var items = [WebDAVFileItem]()
+    var successful = Set<String>()
+    var artworkAlbumIDs = Set<String>()
+    var embeddedCovers = plan.previous.embeddedCovers
+    var start = 0
+    while start < filesToRead.count {
+      try Task.checkCancellation()
+      let width = try await PlaybackBandwidth.batchSize(Self.metadataFetchConcurrency)
+      let end = min(start + width, filesToRead.count)
+      let batch = Array(filesToRead[start ..< end])
+      let results = await Self.readBatch(batch, baseIndex: start, attachments: plan.attachments,
+                                         staging: staging, client: client)
+      for (index, result, reason) in results {
+        let path = filesToRead[index].relativePath
+        guard let item = result else {
+          report.failures.append(.init(path: path, reason: reason, key: path, kind: "audio"))
           continue
         }
-        // Keep one artwork copy per album instead of one per song.
-        if item.artwork != nil, !artworkAlbumIDs.insert(item.albumID).inserted {
-          item.artwork = nil
-        }
+        if !knownPaths.contains(path) && existingFiles[path] == nil { report.added += 1 }
+        else { report.updated += 1 }
+        if item.stagedArtwork != nil { embeddedCovers.insert(item.remotePath) }
+        else { embeddedCovers.remove(item.remotePath) }
+        if item.stagedArtwork != nil { artworkAlbumIDs.insert(item.albumID) }
+        successful.insert(path)
         items.append(item)
-        statusNotifyier?.notifyParsedObject(ofType: .song)
+      }
+      statusNotifyier?.notifyParsedObjects(ofType: .song, count: results.count)
+      let before = batches.saved
+      try await batches.flush(items, hasMore: end < filesToRead.count, callbacks: statusNotifyier,
+                              storage: storage, id: accountObjectId, info: accountInfo)
+      if batches.saved > before {
+        for item in items {
+          checkpoint.audio[item.remotePath] = filesByPath[item.remotePath].map(WebDAVScanIndex.Version.init)
+        }
+        checkpoint.embeddedCovers = embeddedCovers
+        items.removeAll()
+        try await checkpoint.persist(at: resumeURL)
       }
       start = end
     }
 
-    let itemsToWrite = items
+    let failedReads = filesToRead.count - successful.count + plan.attachments.failed
     let activeSongPaths = Set(audioFiles.map(\.relativePath))
-    let cacheFileManager = CacheFileManager.shared
-    try await storage.async.perform { asyncCompanion in
-      let account = asyncCompanion.library.getAccount(managedObjectId: accountObjectId)
-      FileSourceLibraryWriter.write(
-        items: itemsToWrite,
-        account: account,
-        accountInfo: accountInfo,
-        library: asyncCompanion.library,
-        cacheFileManager: cacheFileManager
+    let missing = knownPaths.subtracting(activeSongPaths)
+    if WebDAVReport.retry == nil, !reachedEntryLimit, failedReads == 0,
+       missing.count >= 10 || (!missing.isEmpty && missing.count * 4 >= knownPaths.count),
+       !missing.isSubset(of: WebDAVReport.approved) {
+      report.heldPaths = missing
+    }
+    let canCleanUp = report.heldPaths.isEmpty && WebDAVReport.retry == nil && Self.canCleanUp(
+      audioCount: audioFiles.count,
+      reachedEntryLimit: reachedEntryLimit,
+      failedReads: failedReads
+    )
+    if !canCleanUp {
+      os_log(
+        "WebDAV cleanup skipped: %d audio files, entry limit reached: %d, failed reads: %d",
+        log: log, type: .info, audioFiles.count, reachedEntryLimit ? 1 : 0,
+        filesToRead.count - successful.count + plan.attachments.failed
       )
-      if !audioFiles.isEmpty, !reachedEntryLimit {
-        FileSourceLibraryWriter.removeStaleEntries(
+    }
+    let itemsToWrite = items
+    let embedded = embeddedCovers
+    let reread = successful
+    report.cleanupSkipped = !canCleanUp
+    report.covers += artworkAlbumIDs.count
+    // Check the owning task again after waiting for the Core Data queue.
+    try Task.checkCancellation()
+    let reportRetry = report.partialRetry
+    let (updated, removed) = try await storage.async.performAndGet { asyncCompanion -> (WebDAVScanIndex, Int) in
+      try Task.checkCancellation()
+      var next = plan.previous
+      next.complete = canCleanUp
+      next.embeddedCovers = embedded
+      for file in audioFiles where (!reportRetry && !plan.needsRead.contains(file.relativePath)) || reread.contains(file.relativePath) {
+        next.audio[file.relativePath] = .init(file)
+      }
+      if canCleanUp {
+        next.audio = next.audio.filter { activeSongPaths.contains($0.key) }
+        next.lyrics = next.lyrics.filter { activeSongPaths.contains($0.key) }
+        next.embeddedCovers.formIntersection(activeSongPaths)
+        let directories = Set(audioFiles.map(\.directoryPath))
+        next.covers = next.covers.filter { directories.contains($0.key) || activeSongPaths.contains($0.key) }
+      }
+      let account = asyncCompanion.library.getAccount(managedObjectId: accountObjectId)
+      if !itemsToWrite.isEmpty {
+        FileSourceLibraryWriter.write(
+          items: itemsToWrite, account: account, accountInfo: accountInfo,
+          library: asyncCompanion.library, cacheFileManager: cacheFileManager
+        )
+      }
+      try plan.attachments.apply(
+        previous: plan.previous, next: &next, account: account, library: asyncCompanion.library,
+        files: cacheFileManager, reread: reread
+      )
+      var removed = 0
+      if canCleanUp {
+        removed = FileSourceLibraryWriter.removeStaleEntries(
           library: asyncCompanion.library,
           account: account,
           activeSongPaths: activeSongPaths,
           cacheFileManager: cacheFileManager
         )
+        FileSourceLibraryWriter.deduplicateSongs(
+          account: account,
+          library: asyncCompanion.library
+        )
       }
-      FileSourceLibraryWriter.mergeAlbumsByName(
-        account: account,
-        library: asyncCompanion.library
-      )
-      FileSourceLibraryWriter.deduplicateSongs(
-        account: account,
-        library: asyncCompanion.library
-      )
       FileSourceLibraryWriter.updateDenormalizedValues(
         account: account,
         library: asyncCompanion.library
       )
-      // Older builds named the album of untagged files in the library root after the root folder
-      // itself. Keep the album, but give it the neutral name.
-      let rootAlbumID = FileSourceLibraryWriter.stableID(prefix: "webdav_album_", value: "path:")
-      if let rootAlbum = asyncCompanion.library.getAlbum(
-        for: account,
-        id: rootAlbumID,
-        isDetailFaultResolution: false
-      ) {
-        rootAlbum.name = "Unknown Album"
-      }
-      asyncCompanion.saveContext()
+      try Task.checkCancellation()
+      return (next, removed)
     }
+    report.removed = removed
+    try Task.checkCancellation()
+    if let indexURL {
+      try await Task.detached(priority: .utility) { try updated.save(to: indexURL) }.value
+    }
+    try Task.checkCancellation()
+    if !plan.attachments.lyrics.isEmpty || !plan.attachments.removedLyrics.isEmpty,
+       let playing = FmusicKit.shared.player.currentlyPlaying?.asSong,
+       playing.account?.info == accountInfo, let path = playing.url,
+       plan.attachments.lyrics[path] != nil || plan.attachments.removedLyrics.contains(path) {
+      NotificationCenter.default.post(name: .onlineLyricsDidUpdate, object: nil, userInfo: ["songID": playing.id])
+    }
+    if !artworkAlbumIDs.isEmpty || !plan.attachments.covers.isEmpty || !plan.attachments.removedCovers.isEmpty {
+      ArtworkImageLoader.clearCache()
+    }
+    report.save(accountInfo)
+    if reachedEntryLimit { throw WebDAVError.listingLimit(Self.maximumEntryCount) }
+    if failedReads > 0 { throw WebDAVError.incompleteScan(failedReads) }
+    if let resumeURL { try? FileManager.default.removeItem(at: resumeURL) }
     storage.settings.accounts.updateSetting(accountInfo) { accountSettings in
       accountSettings.libraryIndexVersion = Self.indexVersion
     }
@@ -274,18 +386,28 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
       "WebDAV indexing finished: %d songs in %.1fs",
       log: log,
       type: .info,
-      itemsToWrite.count,
+      successful.count,
       Date().timeIntervalSince(syncStart)
     )
   }
 
+  // A partial scan may add tracks, but must not remove or merge existing records.
+  nonisolated static func canCleanUp(
+    audioCount: Int,
+    reachedEntryLimit: Bool,
+    failedReads: Int
+  ) -> Bool {
+    audioCount > 0 && !reachedEntryLimit && failedReads == 0
+  }
+
   // MARK: Enumeration
 
-  private nonisolated static func enumerate(
+  nonisolated static func enumerate(
     client: WebDAVClient,
-    limit: Int
+    limit: Int,
+    discovered: (@MainActor @Sendable ([WebDAVEntry]) async throws -> Void)? = nil
   ) async throws
-    -> [WebDAVEntry] {
+    -> (entries: [WebDAVEntry], truncated: Bool) {
     var level = [""]
     var visited = Set<String>()
     var entries = [WebDAVEntry]()
@@ -294,7 +416,9 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
       var nextLevel = [String]()
       var index = 0
       while index < level.count {
-        let end = min(index + Self.metadataFetchConcurrency, level.count)
+        try Task.checkCancellation()
+        let width = try await PlaybackBandwidth.batchSize(Self.metadataFetchConcurrency)
+        let end = min(index + width, level.count)
         let batch = Array(level[index ..< end])
         let responses = try await withThrowingTaskGroup(
           of: [WebDAVEntry].self
@@ -310,7 +434,11 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
           return collected
         }
         for response in responses {
+          try Task.checkCancellation()
+          if let discovered { try await discovered(Array(response.prefix(limit - entries.count))) }
           for entry in response {
+            // Only report truncation when another entry actually exists.
+            if entries.count == limit { return (entries, true) }
             entries.append(entry)
             if entry.isDirectory, !entry.relativePath.isEmpty,
                visited.insert(entry.relativePath).inserted {
@@ -318,102 +446,186 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
             }
           }
         }
-        if entries.count >= limit { return entries }
         index = end
       }
       level = nextLevel
     }
-    return entries
+    return (entries, false)
   }
 
-  private nonisolated static func fetchCover(
-    directory: String,
-    filesByPath: [String: WebDAVEntry],
-    client: WebDAVClient
-  ) async
-    -> Data? {
-    for coverName in coverFileNames {
-      let path = directory.isEmpty ? coverName : "\(directory)/\(coverName)"
-      guard filesByPath[path] != nil else { continue }
-      if let data = try? await client.fetchData(relativePath: path), !data.isEmpty {
-        // One compressed copy per folder; every song in it shares this data.
-        return ArtworkImageEncoder.compressedData(from: data)
+  struct Plan: Sendable {
+    var previous: WebDAVScanIndex
+    var audio = [WebDAVEntry]()
+    var needsRead = Set<String>()
+    var attachments = WebDAVAttachments()
+  }
+
+  nonisolated static func planScan(
+    _ audio: [WebDAVEntry], files: [String: WebDAVEntry], existing: [String: WebDAVExistingFileInfo],
+    indexURL: URL?, checkpoint: WebDAVScanIndex = WebDAVScanIndex(), client: WebDAVClient, staging: URL, complete: Bool
+  ) async throws -> Plan {
+    var plan = Plan(previous: .load(from: indexURL))
+    for (path, version) in checkpoint.audio where existing[path] != nil {
+      plan.previous.complete = false
+      plan.previous.audio[path] = version
+      plan.previous.lyrics[path] = nil
+      plan.previous.covers[(path as NSString).deletingLastPathComponent] = nil
+      if checkpoint.embeddedCovers.contains(path) { plan.previous.embeddedCovers.insert(path) }
+      else { plan.previous.embeddedCovers.remove(path) }
+    }
+    var jobs = [WebDAVAttachments.Job]()
+    var directories = Set<String>()
+    var refreshCovers = Set<String>()
+    for file in audio {
+      try Task.checkCancellation()
+      let path = file.relativePath
+      let directory = file.directoryPath
+      directories.insert(directory)
+      let old = existing[path]
+      let unchanged: Bool
+      if let old, let version = plan.previous.audio[path] {
+        unchanged = version.matches(file) && old.size == file.size
+      } else if let old, let date = file.lastModified, file.etag == nil {
+        unchanged = old.size == file.size && abs(old.lastModified.timeIntervalSince(date)) < 1
+      } else {
+        unchanged = false
+      }
+      if !unchanged || old?.missingArtwork == true {
+        plan.audio.append(file)
+        plan.needsRead.insert(path)
+        refreshCovers.insert(directory)
+      }
+      let base = (path as NSString).deletingPathExtension
+      let pictures = WebDAVScanIndex.imageExtensions.compactMap { files[base + "." + $0] }
+      if pictures.isEmpty {
+        if complete && plan.previous.covers[path] != nil {
+          plan.attachments.removedCovers.insert(path)
+          refreshCovers.insert(directory)
+        }
+      } else if (!unchanged || !plan.previous.embeddedCovers.contains(path)),
+                !unchanged || old?.missingArtwork == true || plan.previous.covers[path]?.matches(pictures.first) != true {
+        jobs.append(.init(key: path, candidates: pictures, cover: true))
+      }
+      let candidates = WebDAVScanIndex.lyricPaths(for: file).compactMap { files[$0] }
+      let previous = plan.previous.lyrics[path]
+      if candidates.isEmpty {
+        if complete && previous != nil { plan.attachments.removedLyrics.insert(path) }
+      } else if !unchanged || previous?.matches(candidates.first) != true {
+        jobs.append(.init(key: path, candidates: candidates, cover: false))
       }
     }
-    return nil
+    for directory in directories {
+      let candidates = WebDAVScanIndex.coverPaths(in: directory).compactMap { files[$0] }
+      let previous = plan.previous.covers[directory]
+      if candidates.isEmpty {
+        if complete && previous != nil { plan.attachments.removedCovers.insert(directory) }
+      } else if refreshCovers.contains(directory) || previous?.matches(candidates.first) != true {
+        jobs.append(.init(key: directory, candidates: candidates, cover: true))
+      }
+    }
+    plan.audio.sort { $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending }
+    if let retry = WebDAVReport.retry {
+      let audioKeys = Set(retry.failures.filter { $0.kind == "audio" }.map(\.key))
+      plan.audio = audio.filter { audioKeys.contains($0.relativePath) }
+      plan.needsRead = Set(plan.audio.map(\.relativePath))
+      plan.attachments = WebDAVAttachments()
+      for failure in retry.failures where
+        failure.kind == "audio" ? !plan.needsRead.contains(failure.key) : files[failure.path] == nil {
+        plan.attachments.failures.append(.init(path: failure.path, reason: "来源中已找不到文件，请完整同步",
+                                              key: failure.key, kind: failure.kind))
+      }
+      jobs = retry.failures.compactMap { failure in
+        guard failure.kind != "audio", let entry = files[failure.path] else { return nil }
+        return .init(key: failure.key, candidates: [entry], cover: failure.kind == "cover")
+      }
+    }
+    try await plan.attachments.download(jobs, client: client, staging: staging)
+    return plan
   }
 
   // MARK: Metadata
 
+  private nonisolated static func readBatch(
+    _ batch: [WebDAVEntry], baseIndex: Int, attachments: WebDAVAttachments?, staging: URL, client: WebDAVClient
+  ) async -> [(Int, WebDAVFileItem?, String)] {
+    return await withTaskGroup(
+      of: (Int, WebDAVFileItem?, String).self
+    ) { group -> [(Int, WebDAVFileItem?, String)] in
+      for (offset, file) in batch.enumerated() {
+        group.addTask {
+          do {
+            let item = try await Self.read(
+              entry: file,
+              sidecarURL: attachments?.lyrics[file.relativePath]?.url,
+              staging: staging,
+              client: client
+            )
+            return (baseIndex + offset, item, "")
+          } catch {
+            return (baseIndex + offset, nil, error.localizedDescription)
+          }
+        }
+      }
+      var collected = [(Int, WebDAVFileItem?, String)]()
+      collected.reserveCapacity(batch.count)
+      for await result in group { collected.append(result) }
+      return collected.sorted { $0.0 < $1.0 }
+    }
+  }
+
   private nonisolated static func read(
     entry: WebDAVEntry,
-    filesByPath: [String: WebDAVEntry],
-    coverData: Data?,
+    sidecarURL: URL?,
+    staging: URL,
     client: WebDAVClient
-  ) async
-    -> WebDAVFileItem? {
+  ) async throws
+    -> WebDAVFileItem {
     let extensionName = entry.fileExtension
-    guard !extensionName.isEmpty,
-          let headData = try? await client.fetchData(
-            relativePath: entry.relativePath,
-            range: 0 ... (metadataHeadBytes - 1)
-          ),
-          !headData.isEmpty
-    else { return nil }
+    let headData = try await client.metadataPrefix(for: entry)
+    guard !extensionName.isEmpty, !headData.isEmpty else { throw WebDAVError.invalidResponse }
 
-    var flacTags: FlacTags?
-    var mp3Tags: MP3Tags?
-    var avDuration = 0
     let temporaryURL = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString)
       .appendingPathExtension(extensionName)
     defer { try? FileManager.default.removeItem(at: temporaryURL) }
-    if (try? headData.write(to: temporaryURL)) != nil {
-      if extensionName == "flac" {
-        flacTags = FlacTagReader.read(url: temporaryURL)
-      } else if extensionName == "mp3" {
-        mp3Tags = MP3TagReader.read(url: temporaryURL)
-      }
-      if flacTags?.duration == nil {
-        let asset = AVURLAsset(url: temporaryURL)
-        if let duration = try? await asset.load(.duration) {
-          let seconds = CMTimeGetSeconds(duration)
-          if seconds.isFinite, seconds > 0 { avDuration = Int(seconds.rounded()) }
-        }
-      }
-    }
-
-    let duration = flacTags?.duration ?? avDuration
+    try headData.write(to: temporaryURL)
+    let tags = await AudioTags.read(temporaryURL)
+    let duration = tags.duration ?? 0
     let fileName = entry.fileNameWithoutExtension
-    let (trackFromName, nameWithoutTrack) = trackNumber(from: fileName)
+    let (trackFromName, nameWithoutTrack) = FileSourceMetadataReader.trackNumber(from: fileName)
     let nameParts = nameWithoutTrack.components(separatedBy: " - ")
-    let sidecar = await fetchLyrics(
-      entry: entry,
-      filesByPath: filesByPath,
-      client: client
-    )
+    let sidecar = sidecarURL.flatMap { try? LyricsSidecarReader.read($0) }
     let lyrics = LyricsTextParser.preferredLocalLyrics(
       sidecar: sidecar,
-      embedded: flacTags?.lyrics ?? mp3Tags?.lyrics
+      embedded: tags.lyrics
     )
     let lyricTags = lyrics.map(LyricMetadataTags.parse)
 
-    let tagTitle = LyricMetadataTags.firstNonEmpty(flacTags?.title, mp3Tags?.title)
+    let tagTitle = LyricMetadataTags.firstNonEmpty(
+      tags.title
+    )
     // User libraries name files "Title - Artist"; this fork previously assumed
     // the reverse and swapped every untagged song.
     let title = tagTitle ?? lyricTags?.title
       ?? (nameParts.count >= 2 ? nameParts.first! : nameWithoutTrack)
-    let tagArtist = LyricMetadataTags.firstNonEmpty(flacTags?.artist, mp3Tags?.artist)
+    let tagArtist = LyricMetadataTags.firstNonEmpty(
+      tags.artist
+    )
     let artistName = tagArtist ?? lyricTags?.artist
       ?? (nameParts.count >= 2 ? nameParts.dropFirst().joined(separator: " - ") : "Unknown Artist")
     let directoryName = entry.directoryPath.isEmpty
       ? "Unknown Album"
       : (entry.directoryPath as NSString).lastPathComponent
-    let albumTag = LyricMetadataTags.firstNonEmpty(flacTags?.album, mp3Tags?.album)
+    let albumTag = LyricMetadataTags.firstNonEmpty(
+      tags.album
+    )
     let albumName = albumTag ?? lyricTags?.album ?? directoryName
+    let albumArtist = LyricMetadataTags.firstNonEmpty(
+      tags.albumArtist
+    )
     let albumKey = FileSourceLibraryWriter.albumKey(
       albumName: albumTag ?? lyricTags?.album,
-      fallbackDirectoryPath: entry.directoryPath
+      artist: artistName, albumArtist: albumArtist, directory: entry.directoryPath
     )
     let mimeType = MimeFileConverter.resolveMimeType(
       remoteContentType: entry.contentType,
@@ -421,62 +633,36 @@ final class WebDAVLibraryIndexer: LibrarySyncer {
     )
     let bitrate = duration > 0 ? (entry.size * 8) / duration : 0
 
-    // Covers from tags are compressed here; folder covers are already
-    // compressed once per directory in fetchCover().
-    let tagArtwork = flacTags?.picture ?? mp3Tags?.picture
-    let artwork = tagArtwork.map(ArtworkImageEncoder.compressedData(from:)) ?? coverData
+    // Directory covers are applied separately, once per album.
+    let tagArtwork = tags.picture
+    var stagedArtwork: URL?
+    if let tagArtwork {
+      let url = staging.appendingPathComponent(UUID().uuidString)
+      try ArtworkImageEncoder.compressedData(from: tagArtwork).write(to: url)
+      stagedArtwork = url
+    }
 
     return WebDAVFileItem(
       remotePath: entry.relativePath,
       songID: FileSourceLibraryWriter.stableID(prefix: "webdav_song_", value: entry.relativePath),
-      albumID: FileSourceLibraryWriter.stableID(prefix: "webdav_album_", value: albumKey),
+      albumID: LibraryHealth.unknown(albumName, artist: false)
+        ? FileSourceLibraryWriter.isolatedID("webdav", FileSourceLibraryWriter.stableID(prefix: "webdav_song_", value: entry.relativePath))
+        : FileSourceLibraryWriter.albumID(scope: "webdav", key: albumKey),
       title: title,
       artistName: artistName,
+      albumArtistName: albumArtist,
       albumName: albumName,
-      genreName: flacTags?.genre ?? mp3Tags?.genre,
-      year: flacTags?.year ?? mp3Tags?.year ?? 0,
-      track: flacTags?.track ?? mp3Tags?.track ?? trackFromName,
+      genreName: tags.genre,
+      year: tags.year ?? 0,
+      track: tags.track ?? trackFromName,
       duration: duration,
       size: entry.size,
       bitrate: bitrate,
+      replayGain: tags.replayGain ?? 0,
       contentType: mimeType,
-      artwork: artwork,
+      stagedArtwork: stagedArtwork,
       lyrics: lyrics,
       addedDate: entry.lastModified ?? Date()
     )
-  }
-
-  private nonisolated static func fetchLyrics(
-    entry: WebDAVEntry,
-    filesByPath: [String: WebDAVEntry],
-    client: WebDAVClient
-  ) async
-    -> String? {
-    let base = entry.directoryPath.isEmpty
-      ? entry.fileNameWithoutExtension
-      : "\(entry.directoryPath)/\(entry.fileNameWithoutExtension)"
-    for candidate in [
-      "\(base).yrc", "\(base).YRC", "\(base).qrc", "\(base).QRC",
-      "\(base).krc", "\(base).KRC", "\(base).lrc", "\(base).LRC",
-    ] {
-      guard filesByPath[candidate] != nil else { continue }
-      if let data = try? await client.fetchData(relativePath: candidate),
-         let content = LyricsSidecarReader.text(from: data),
-         !content.isEmpty {
-        return content
-      }
-    }
-    return nil
-  }
-
-  private nonisolated static func trackNumber(from fileName: String) -> (Int, String) {
-    let trimmed = fileName.trimmingCharacters(in: .whitespaces)
-    let digits = trimmed.prefix { $0.isNumber }
-    guard !digits.isEmpty, let number = Int(digits) else { return (0, trimmed) }
-    var rest = trimmed.dropFirst(digits.count)
-    while let first = rest.first, first == "." || first == "-" || first == "_" || first == " " {
-      rest = rest.dropFirst()
-    }
-    return (number, String(rest))
   }
 }

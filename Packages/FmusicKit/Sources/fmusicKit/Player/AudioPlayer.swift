@@ -38,8 +38,8 @@ final class WeakMusicPlayable {
 @MainActor
 public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   public static let replayInsteadPlayPreviousTimeInSec = 5.0
-  static let progressTimeStartThreshold: Double = 15.0
-  static let progressTimeEndThreshold: Double = 15.0
+  nonisolated static let progressTimeStartThreshold: Double = 15.0
+  nonisolated static let progressTimeEndThreshold: Double = 15.0
 
   var currentlyPlaying: AbstractPlayable? {
     queueHandler.currentlyPlaying
@@ -53,7 +53,16 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
     queueHandler.currentPodcastItem
   }
 
-  var isShouldPauseAfterFinishedPlaying = false
+  var isShouldPauseAfterFinishedPlaying = false {
+    didSet { backendAudioPlayer.refreshPreload() }
+  }
+  private var autoplayTask: Task<Void, Never>?
+
+  private func cancelAutoplay() {
+    autoplayTask?.cancel()
+    autoplayTask = nil
+  }
+
   var autoplayCB: (@MainActor (Song) async throws -> [Song])?
 
   private var playerStatus: PlayerStatusPersistent
@@ -64,6 +73,8 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   private var notifierList: [WeakMusicPlayable] = []
   public private(set) var currentRadioNowPlaying: RadioNowPlayingInfo?
   private var lastRadioStreamTitle: String?
+  private var recovery = PlaybackRecovery<String>()
+  private var pendingPlay: AbstractPlayable?
   private var lastSavedProgress: Double = -.infinity
 
   init(
@@ -81,7 +92,8 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
     self.userStatistics = userStatistics
     super.init()
     self.backendAudioPlayer.responder = self
-    self.backendAudioPlayer.nextPlayablePreloadCB = { () in
+    self.backendAudioPlayer.nextPlayablePreloadCB = { [weak self] in
+      guard let self else { return nil }
       guard !self.isShouldPauseAfterFinishedPlaying else { return nil }
       guard self.playerStatus.repeatMode != .single else { return nil }
       guard let nextPlayerIndex = self.nextPlayerIndex else { return nil }
@@ -110,17 +122,21 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   private func replayCurrentItem() {
     os_log(.debug, "Replay")
     if let currentPlayable = currentlyPlaying {
+      currentPlayable.playProgress = 0
       insertIntoPlayer(playable: currentPlayable)
     }
-    notifyItemStartedPlayingFromBeginning()
   }
 
-  private func insertIntoPlayer(playable: AbstractPlayable) {
+  private func insertIntoPlayer(playable: AbstractPlayable, recovering: Bool = false) {
+    if !recovering { recovery = PlaybackRecovery() }
+    cancelAutoplay()
+    lastSavedProgress = -.infinity
     userStatistics.playedItem(
       repeatMode: playerStatus.repeatMode,
       isShuffle: playerStatus.isShuffle
     )
-    playable.countPlayed()
+    pendingPlay = playable.isSong ? playable : nil
+    if !playable.isSong { playable.countPlayed() }
     backendAudioPlayer.crossfadeDuration = Double(settings.user.crossfadeSeconds)
     backendAudioPlayer.requestToPlay(
       playable: playable,
@@ -138,6 +154,7 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
 
   // BackendAudioPlayerNotifiable
   func didItemFinishedPlaying() {
+    currentlyPlaying?.playProgress = 0
     if isShouldPauseAfterFinishedPlaying {
       isShouldPauseAfterFinishedPlaying = false
       pause()
@@ -156,6 +173,7 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   }
 
   func play() {
+    cancelAutoplay()
     if !backendAudioPlayer.canBeContinued {
       if let currentPlayable = currentlyPlaying {
         insertIntoPlayer(playable: currentPlayable)
@@ -189,10 +207,9 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   }
 
   func play(playerIndex: PlayerIndex) {
-    guard let playable = queueHandler.markAndGetPlayableAsPlaying(at: playerIndex) else {
-      stop()
-      return
-    }
+    guard queueHandler.getPlayable(at: playerIndex) != nil else { return }
+    saveCurrentProgress()
+    guard let playable = queueHandler.markAndGetPlayableAsPlaying(at: playerIndex) else { return }
     insertIntoPlayer(playable: playable)
   }
 
@@ -223,15 +240,24 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
               let song = currentlyPlaying?.asSong,
               let cb = autoplayCB,
               !backendAudioPlayer.isOfflineMode {
-      Task { @MainActor [weak self] in
-        guard let self else { return }
+      guard autoplayTask == nil else { return }
+      autoplayTask = Task { @MainActor [weak self] in
+        guard let self, !Task.isCancelled else { return }
+        defer { if !Task.isCancelled { autoplayTask = nil } }
         do {
           let similarSongs = try await cb(song)
+          guard !Task.isCancelled, currentlyPlaying == song,
+                settings.user.isAutoplayEnabled, !backendAudioPlayer.isOfflineMode else { return }
+          if let nextPlayerIndex {
+            play(playerIndex: nextPlayerIndex)
+            return
+          }
           guard !similarSongs.isEmpty else { stop(); return }
           queueHandler.appendContextQueue(playables: similarSongs)
           play(playerIndex: PlayerIndex(queueType: .next, index: 0))
         } catch {
-          stop()
+          guard !Task.isCancelled, currentlyPlaying == song else { return }
+          if let nextPlayerIndex { play(playerIndex: nextPlayerIndex) } else { stop() }
         }
       }
     } else {
@@ -240,18 +266,24 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   }
 
   private var nextPlayerIndex: PlayerIndex? {
-    if queueHandler.userQueueCount > 0 {
-      return PlayerIndex(queueType: .user, index: 0)
-    } else if queueHandler.nextQueueCount > 0 {
-      return PlayerIndex(queueType: .next, index: 0)
-    } else if playerStatus.repeatMode == .all, queueHandler.prevQueueCount > 0 {
-      return PlayerIndex(queueType: .prev, index: 0)
-    } else {
-      return nil
-    }
+    Self.nextIndex(
+      queued: queueHandler.userQueueCount, upcoming: queueHandler.nextQueueCount,
+      previous: queueHandler.prevQueueCount, repeatAll: playerStatus.repeatMode == .all
+    )
+  }
+
+  nonisolated static func nextIndex(
+    queued: Int, upcoming: Int, previous: Int, repeatAll: Bool
+  ) -> PlayerIndex? {
+    if queued > 0 { return PlayerIndex(queueType: .user, index: 0) }
+    if upcoming > 0 { return PlayerIndex(queueType: .next, index: 0) }
+    if repeatAll && previous > 0 { return PlayerIndex(queueType: .prev, index: 0) }
+    return nil
   }
 
   func pause() {
+    cancelAutoplay()
+    saveCurrentProgress()
     if let currentlyPlaying = currentlyPlaying,
        currentlyPlaying.isRadio {
       stopButRemainIndex()
@@ -263,12 +295,18 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
 
   // BackendAudioPlayerNotifiable
   func stop() {
+    cancelAutoplay()
+    pendingPlay = nil
+    saveCurrentProgress()
     backendAudioPlayer.stop()
     playerStatus.stop()
     notifyPlayerStopped()
   }
 
   func stopButRemainIndex() {
+    cancelAutoplay()
+    pendingPlay = nil
+    saveCurrentProgress()
     backendAudioPlayer.stop()
     notifyPlayerStopped()
   }
@@ -290,7 +328,13 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
          (playable.isSong || backendAudioPlayer.isErrorOccurred) && settings.user
            .isPlayerSongPlaybackResumeEnabled
        ) {
-      backendAudioPlayer.seek(toSecond: Double(playable.playProgress))
+      let saved = Double(playable.playProgress)
+      if playable.isSong && !backendAudioPlayer.isErrorOccurred,
+         !Self.canRestore(saved, duration: Double(playable.duration)) {
+        playable.playProgress = 0
+        return
+      }
+      backendAudioPlayer.restorePositionIfNeeded(saved)
     }
   }
 
@@ -300,6 +344,21 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
     // The tick runs at 5 Hz; refreshing the resume position on every tick is not needed for
     // the whole-second UI. Update it every 5 s of playback instead.
     let elapsed = backendAudioPlayer.elapsedTime
+    if let pendingPlay, elapsed.isFinite, elapsed > 0,
+       !pendingPlay.playableManagedObject.isDeleted, currentlyPlaying == pendingPlay,
+       backendAudioPlayer.isRendering(pendingPlay) {
+      recovery = PlaybackRecovery()
+      self.pendingPlay = nil
+      pendingPlay.countPlayed()
+      if let context = pendingPlay.playableManagedObject.managedObjectContext {
+        do {
+          try context.save()
+          NotificationCenter.default.post(name: ListeningList.changed, object: nil)
+        } catch {
+          NSLog("Unable to persist playback history: %@", error.localizedDescription)
+        }
+      }
+    }
     guard abs(elapsed - lastSavedProgress) >= 5 else { return }
     lastSavedProgress = elapsed
     if let currentItem = currentlyPlaying {
@@ -318,18 +377,29 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
     updateRadioNowPlaying(from: metadata, radio: radio)
   }
 
+  private func saveCurrentProgress() {
+    if let playable = currentlyPlaying { savePlayInformation(of: playable) }
+  }
+
+  nonisolated static func canRestore(_ saved: Double, duration: Double) -> Bool {
+    saved.isFinite && saved > 0 && (duration <= 0 || saved < duration - progressTimeEndThreshold)
+  }
+
+  nonisolated static func resumePosition(elapsed: Double, duration: Double) -> Int? {
+    guard duration.isFinite, duration > 0, duration < Double(Int.max),
+          elapsed.isFinite, elapsed > 0, elapsed <= duration else { return nil }
+    guard elapsed > progressTimeStartThreshold, elapsed < duration - progressTimeEndThreshold
+    else { return 0 }
+    return Int(elapsed)
+  }
+
   private func savePlayInformation(of playable: AbstractPlayable) {
-    let playDuration = backendAudioPlayer.duration
-    let playProgress = backendAudioPlayer.elapsedTime
-    if playDuration != 0.0, playProgress != 0.0, playable == currentlyPlaying {
-      playable.playDuration = Int(playDuration)
-      if playProgress > Self.progressTimeStartThreshold,
-         playProgress < (playDuration - Self.progressTimeEndThreshold) {
-        playable.playProgress = Int(playProgress)
-      } else {
-        playable.playProgress = 0
-      }
-    }
+    guard backendAudioPlayer.hasActiveClock(for: playable) else { return }
+    let duration = backendAudioPlayer.duration
+    guard let position = Self.resumePosition(elapsed: backendAudioPlayer.elapsedTime, duration: duration)
+    else { return }
+    if playable.playDuration != Int(duration) { playable.playDuration = Int(duration) }
+    if playable.playProgress != position { playable.playProgress = position }
   }
 
   var audioAnalyzer: AudioAnalyzer { backendAudioPlayer.audioAnalyzer }
@@ -361,6 +431,19 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   }
 
   // BackendAudioPlayerNotifiable
+  func playbackFailed(_ reason: PlaybackFailure, for item: AbstractPlayable, advance: Bool) {
+    guard currentlyPlaying == item else { return }
+    pendingPlay = nil
+    guard advance, !isShouldPauseAfterFinishedPlaying, item.isSong,
+          let selected = recovery.advance(in: queueHandler, failure: reason,
+                                          repeatAll: playerStatus.repeatMode == .all) else {
+      isShouldPauseAfterFinishedPlaying = false
+      stopButRemainIndex()
+      return
+    }
+    insertIntoPlayer(playable: selected, recovering: true)
+  }
+
   func notifyErrorOccurred(error: Error) {
     compactNotifiers()
     for notifier in notifierList {
@@ -397,6 +480,7 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   }
 
   func notifyPlaylistUpdated() {
+    backendAudioPlayer.refreshPreload()
     compactNotifiers()
     for notifier in notifierList {
       notifier.value?.didPlaylistChange()
@@ -418,6 +502,7 @@ public class AudioPlayer: NSObject, BackendAudioPlayerNotifiable {
   }
 
   func notifyRepeatUpdated() {
+    backendAudioPlayer.refreshPreload()
     compactNotifiers()
     for notifier in notifierList {
       notifier.value?.didRepeatChange()

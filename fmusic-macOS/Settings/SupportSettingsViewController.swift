@@ -54,7 +54,7 @@ final class SupportSettingsViewController: SettingsPageViewController {
     }
 
     var copiedLine: String {
-      "\(isoTimestamp)\t\(typeText)\t\(message)"
+      "\(isoTimestamp)\t\(typeText)"
     }
   }
 
@@ -80,13 +80,15 @@ final class SupportSettingsViewController: SettingsPageViewController {
   override func buildForm() {
     rows = Self.loadEventRows()
 
-    addButton(title: L10n.tr("Report an issue on GitHub")) {
-      guard let url = Self.issueURL else { return }
-      NSWorkspace.shared.open(url)
-    }
-    addButton(title: L10n.tr("Export log")) { [weak self] in
-      self?.exportLog()
-    }
+    addActions([
+      SettingsButton(title: L10n.tr("Report an issue on GitHub")) {
+        guard let url = Self.issueURL else { return }
+        NSWorkspace.shared.open(url)
+      },
+      SettingsButton(title: L10n.tr("Export log")) { [weak self] in
+        self?.exportLog()
+      },
+    ])
 
     guard !rows.isEmpty else {
       addSection(

@@ -22,7 +22,6 @@ import fmusicKit
 /// 关于: app identity, version/build and the GitHub issue link.
 @MainActor
 final class AboutSettingsViewController: SettingsPageViewController {
-  private static let issueURL = URL(string: "https://github.com/lemonevo/fmusic/issues")
 
   init() {
     super.init(title: L10n.tr("About"))
@@ -42,12 +41,12 @@ final class AboutSettingsViewController: SettingsPageViewController {
 
     let versionRow = makeValueRow(title: L10n.tr("Version"), value: version)
     let buildRow = makeValueRow(title: L10n.tr("Build Number"), value: build)
-    addSection(header: L10n.tr("About"), rows: [versionRow, buildRow])
-
-    addButton(title: L10n.tr("Report an issue on GitHub")) {
-      guard let url = Self.issueURL else { return }
-      NSWorkspace.shared.open(url)
+    let releases = actionRow("版本更新", subtitle: "在浏览器中查看发布记录和下载地址。", button: "查看版本…") {
+      if let url = URL(string: "https://github.com/lemonevo/fmusic/releases") {
+        NSWorkspace.shared.open(url)
+      }
     }
+    addSection(rows: [versionRow, buildRow, releases])
   }
 
   // MARK: - Header

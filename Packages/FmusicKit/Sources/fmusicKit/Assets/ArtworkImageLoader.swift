@@ -23,6 +23,71 @@ import ImageIO
 import AppKit
 #endif
 
+/// Share work while it is running. Cancelling one cell must not cancel another cell's image.
+@MainActor
+final class ArtworkRequests<Key: Hashable & Sendable, Value: Sendable> {
+  private var consumers = [Key: Set<UUID>]()
+  private let limit: Int
+  private var running = 0
+  private var waiting = [CheckedContinuation<Void, Never>]()
+
+  init(limit: Int = 4) { self.limit = max(1, limit) }
+
+  private func acquire() async {
+    if running < limit { running += 1; return }
+    await withCheckedContinuation { waiting.append($0) }
+  }
+
+  private func release() {
+    if waiting.isEmpty { running -= 1 }
+    else { waiting.removeFirst().resume() }
+  }
+
+  private func drop(_ id: UUID, for key: Key) {
+    guard consumers[key]?.remove(id) != nil, consumers[key]?.isEmpty == true else { return }
+    consumers[key] = nil
+    pending.removeValue(forKey: key)?.cancel()
+  }
+
+  private var pending: [Key: Task<Value?, Never>] = [:]
+  private var generation = 0
+
+  func value(for key: Key, load: @escaping @MainActor () async -> Value?) async -> Value? {
+    guard !Task.isCancelled else { return nil }
+    let started = generation
+    let id = UUID()
+    consumers[key, default: []].insert(id)
+    let task: Task<Value?, Never>
+    if let existing = pending[key] {
+      task = existing
+    } else {
+      task = Task {
+        guard !Task.isCancelled else { return nil }
+        await acquire()
+        defer { release() }
+        guard !Task.isCancelled else { return nil }
+        return await load()
+      }
+      pending[key] = task
+    }
+    let result = await withTaskCancellationHandler {
+      await task.value
+    } onCancel: {
+      Task { @MainActor in self.drop(id, for: key) }
+    }
+    drop(id, for: key)
+    guard !Task.isCancelled, generation == started else { return nil }
+    return result
+  }
+
+  func cancelAll() {
+    generation += 1
+    for task in pending.values { task.cancel() }
+    pending.removeAll()
+    consumers.removeAll()
+  }
+}
+
 /// Platform-neutral artwork loading shared by the UIKit and AppKit front-ends.
 ///
 /// Both apps render the same cached artwork files and the same generated placeholders,
@@ -30,6 +95,7 @@ import AppKit
 /// `PlatformImage` values.
 @MainActor
 public enum ArtworkImageLoader {
+  private static let requests = ArtworkRequests<String, PlatformImage>()
   private static let cache: NSCache<NSString, PlatformImage> = {
     let cache = NSCache<NSString, PlatformImage>()
     cache.countLimit = 300
@@ -131,6 +197,7 @@ public enum ArtworkImageLoader {
     useCache: Bool = true
   )
     -> PlatformImage? {
+    guard maxPixelSize > 0 else { return nil }
     let cacheKey = "\(path)#\(maxPixelSize)" as NSString
     if useCache, let cached = cache.object(forKey: cacheKey) {
       return cached
@@ -142,6 +209,11 @@ public enum ArtworkImageLoader {
     return loaded
   }
 
+  /// Memory-only lookup for reusable cells. A miss never touches disk.
+  public static func cachedImage(atPath path: String, maxPixelSize: Int) -> PlatformImage? {
+    cache.object(forKey: "\(path)#\(maxPixelSize)" as NSString)
+  }
+
   /// Loads an artwork file off the main thread (for image views that can update later).
   public static func imageAsync(
     atPath path: String,
@@ -149,21 +221,24 @@ public enum ArtworkImageLoader {
     useCache: Bool = true
   ) async
     -> PlatformImage? {
-    let cacheKey = "\(path)#\(maxPixelSize)" as NSString
-    if useCache, let cached = cache.object(forKey: cacheKey) {
-      return cached
+    guard !Task.isCancelled, maxPixelSize > 0 else { return nil }
+    if !useCache {
+      let image = await loadDownsampledImage(atPath: path, maxPixelSize: maxPixelSize)
+      return Task.isCancelled ? nil : image
     }
-    guard !Task.isCancelled else { return nil }
-    let loaded = await Self.loadDownsampledImage(atPath: path, maxPixelSize: maxPixelSize)
-    guard !Task.isCancelled, let loaded else { return nil }
-    if useCache {
-      cache.setObject(loaded, forKey: cacheKey, cost: decodedCost(of: loaded))
+    if let cached = cachedImage(atPath: path, maxPixelSize: maxPixelSize) { return cached }
+    let key = "\(path)#\(maxPixelSize)"
+    return await requests.value(for: key) {
+      guard let image = await loadDownsampledImage(atPath: path, maxPixelSize: maxPixelSize),
+            !Task.isCancelled else { return nil }
+      cache.setObject(image, forKey: key as NSString, cost: decodedCost(of: image))
+      return image
     }
-    return loaded
   }
 
   /// Clears the shared artwork cache (memory pressure / account switch).
   public static func clearCache() {
+    requests.cancelAll()
     cache.removeAllObjects()
     #if canImport(AppKit) && !targetEnvironment(macCatalyst)
       generatedImageCache.removeAll()
@@ -201,7 +276,7 @@ public enum ArtworkImageLoader {
       0,
       options as CFDictionary
     ) else {
-      return PlatformImages.file(atPath: path)
+      return nil
     }
     return PlatformImages.bitmap(cgImage: downsampled)
   }

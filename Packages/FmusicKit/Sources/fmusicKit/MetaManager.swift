@@ -141,6 +141,7 @@ public class MetaManager {
       getDownloadDelegateCB: getDownloadDelegateCB
     )
     let dlManager = DownloadManager(
+      accountInfo: account.info,
       name: "PlayableDownloader",
       storage: storage.async,
       requestManager: requestManager,
@@ -187,6 +188,7 @@ public class MetaManager {
     )
     requestManager.clearAllDownloadsAsyncIfAllHaveFinished()
     let dlManager = DownloadManager(
+      accountInfo: account.info,
       name: "ArtworkDownloader",
       storage: storage.async,
       requestManager: requestManager,

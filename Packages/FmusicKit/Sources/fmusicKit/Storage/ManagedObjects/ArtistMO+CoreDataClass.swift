@@ -28,6 +28,8 @@ import Foundation
 public final class ArtistMO: AbstractLibraryEntityMO {
   override public func willSave() {
     super.willSave()
+    // Older stores do not have the inverse credits relationship.
+    if entity.relationshipsByName["creditedSongs"] != nil, creditedSongs?.isEmpty == false { return }
     if hasChangedSongs {
       updateSongCount()
     }
@@ -103,6 +105,10 @@ extension ArtistMO: CoreDataIdentifyable {
   }
 
   func passOwnership(to targetArtist: ArtistMO) {
+    for song in creditedSongs ?? [] {
+      guard let credits = song.performers?.array as? [ArtistMO] else { continue }
+      song.performers = NSOrderedSet(array: credits.map { $0 == self ? targetArtist : $0 })
+    }
     let albumsCopy = albums?.compactMap { $0 as? AlbumMO }
     albumsCopy?.forEach {
       $0.artist = targetArtist

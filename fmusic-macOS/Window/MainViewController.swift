@@ -49,6 +49,7 @@ final class MainViewController: NSViewController {
   private let splitViewController = NSSplitViewController()
   private let toolbar = ContentToolbarView()
   private let pageContainer = NSViewController()
+  private var rootItem: SidebarItem?
   private var pageStack: [NSViewController] = []
   private var pageTitles: [String] = []
   private var lyricsPaneItem: NSSplitViewItem?
@@ -420,13 +421,15 @@ final class MainViewController: NSViewController {
 
   func select(item: SidebarItem) {
     sidebarViewController.select(item: item)
-    UserDefaults.standard.set(item.rawValue, forKey: "fmusic.lastSidebarItem")
     showRoot(item: item)
   }
 
   // MARK: - Navigation
 
   private func showRoot(item: SidebarItem) {
+    guard rootItem != item || pageStack.count != 1 else { return }
+    rootItem = item
+    UserDefaults.standard.set(item.rawValue, forKey: "fmusic.lastSidebarItem")
     let controller: NSViewController
     switch item {
     case .home: controller = HomeViewController()
@@ -539,12 +542,6 @@ final class MainViewController: NSViewController {
     })
   }
 
-  /// Opens the home screen and its section editor (toolbar 编辑 button).
-  func presentHomeEditor() {
-    select(item: .home)
-    (pageStack.first as? HomeViewController)?.presentSectionEditor()
-  }
-
   func openAlbum(_ album: Album) {
     push(AlbumDetailViewController(album: album), title: album.name)
   }
@@ -597,6 +594,12 @@ final class MainViewController: NSViewController {
       showsBack: showsBack,
       searchPlaceholder: searchable?.contentSearchPlaceholder
     )
+    if let searchable { toolbar.displaySearchText(searchable.contentSearchText) }
+  }
+
+  func refreshSearchText(for page: ContentSearchable) {
+    guard pageStack.last === page else { return }
+    toolbar.displaySearchText(page.contentSearchText)
   }
 
   private func currentPageDidChangeSearch(text: String) {
@@ -686,7 +689,7 @@ final class MainViewController: NSViewController {
     guard visible else { return }
     let splitView = splitViewController.splitView
     DispatchQueue.main.async { [weak self, weak splitView] in
-      guard let self, let splitView, splitView.subviews.count > 2 else { return }
+      guard self != nil, let splitView, splitView.subviews.count > 2 else { return }
       splitView.setPosition(
         max(260, splitView.bounds.width - 260),
         ofDividerAt: 1

@@ -19,7 +19,7 @@
 import AppKit
 import fmusicKit
 
-/// 播放: volume, crossfade and player behaviour options.
+/// 播放: crossfade and player behaviour options.
 @MainActor
 final class PlaybackSettingsViewController: SettingsPageViewController {
   init() {
@@ -34,16 +34,6 @@ final class PlaybackSettingsViewController: SettingsPageViewController {
     let user = SettingsStore.user
 
     // MARK: Audio & transitions
-
-    let volumeRow = makeSliderRow(
-      title: L10n.tr("Volume"),
-      value: Double(SettingsStore.player.volume),
-      range: 0 ... 1,
-      sliderWidth: 220,
-      valueFormatter: { value in "\(Int((value * 100).rounded()))%" }
-    ) { value in
-      SettingsStore.player.volume = Float(value)
-    }
 
     let crossfadeValues = [0, 3, 5, 8]
     let crossfadeTitles = crossfadeValues.map { seconds in
@@ -74,7 +64,7 @@ final class PlaybackSettingsViewController: SettingsPageViewController {
     }
     addSection(
       header: L10n.tr("Audio"),
-      rows: [volumeRow, crossfadeRow, replayGainRow]
+      rows: [crossfadeRow, replayGainRow]
     )
 
     // MARK: Playback behaviour
@@ -110,46 +100,5 @@ final class PlaybackSettingsViewController: SettingsPageViewController {
       header: L10n.tr("Playback Behavior"),
       rows: [resumeRow, manualPlaybackRow, autoplayRow]
     )
-
-    // MARK: Lyrics sync
-
-    let lyricsOffsetRow = makeSliderRow(
-      title: L10n.tr("Lyrics Offset"),
-      subtitle: L10n.tr(
-        "Positive values show the lyrics earlier, negative values later. 0 ms keeps the lyrics in sync."
-      ),
-      value: Double(user.lyricsOffsetMs),
-      range: -500 ... 500,
-      step: 50,
-      sliderWidth: 180,
-      valueWidth: 100,
-      valueFormatter: { value in
-        Self.lyricsOffsetDescription(Int(value.rounded()))
-      }
-    ) { value in
-      let offset = min(500, max(-500, Int(value.rounded())))
-      guard offset != SettingsStore.user.lyricsOffsetMs else { return }
-      // Copy-mutate-assign like every other settings control so the packaged settings
-      // observer encodes the new value exactly once.
-      SettingsStore.updateUser { $0.lyricsOffsetMs = offset }
-      // Lyrics pages, the sidebar lyrics pane and the desktop lyrics overlay cache the
-      // offset and re-read it when this core notification arrives.
-      FmusicKit.shared.notificationHandler.post(
-        name: .lyricsOffsetChanged,
-        object: nil,
-        userInfo: nil
-      )
-    }
-    addSection(header: L10n.tr("Lyrics Sync"), rows: [lyricsOffsetRow])
-  }
-
-  /// Mirrors the wording used by the lyrics page and the desktop lyrics offset controls.
-  private static func lyricsOffsetDescription(_ milliseconds: Int) -> String {
-    guard milliseconds != 0 else { return L10n.tr("Synced") }
-    let seconds = String(format: "%.1fs", abs(Double(milliseconds)) / 1_000)
-    let direction = milliseconds > 0
-      ? L10n.tr("Lyrics ahead by")
-      : L10n.tr("Lyrics behind by")
-    return "\(direction) \(seconds)"
   }
 }

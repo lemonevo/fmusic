@@ -45,6 +45,14 @@ public protocol ParsedObjectNotifiable {
 
 public protocol SyncCallbacks: ParsedObjectNotifiable, Sendable {
   nonisolated func notifySyncStarted(ofType parsedObjectType: ParsedObjectType, totalCount: Int)
+  func notifyParsedObjects(ofType type: ParsedObjectType, count: Int)
+}
+
+public extension SyncCallbacks {
+  func notifyParsedObjects(ofType type: ParsedObjectType, count: Int) {
+    guard count > 0 else { return }
+    for _ in 0 ..< count { notifyParsedObject(ofType: type) }
+  }
 }
 
 // MARK: - ThreadPerformanceMonitor

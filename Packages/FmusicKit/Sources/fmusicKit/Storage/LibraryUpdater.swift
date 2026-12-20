@@ -350,16 +350,14 @@ public class LibraryUpdater {
     else { return }
     // create account info to have the api type from credentials
     let accountInfo = Account.createInfo(credentials: loginCredentials)
-    var accountObjectIdTemp: NSManagedObjectID!
-    storage.main.perform { asyncCompanion in
+    let accountObjectId = storage.main.perform { asyncCompanion in
       let account = asyncCompanion.library.getAccount(info: accountInfo)
       // the account is propably already created
       // make sure to assign the login credential information to core data
       // needed because AccountInfo doesn't store the API type information
       account.assignInfo(info: accountInfo)
-      accountObjectIdTemp = account.managedObject.objectID
+      return account.managedObject.objectID
     }
-    let accountObjectId: NSManagedObjectID = accountObjectIdTemp
 
     os_log(
       "Create new account/user directory and move all files/dirs inside the account dir",

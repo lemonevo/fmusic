@@ -24,8 +24,14 @@ import fmusicKit
 protocol ContentSearchable: AnyObject {
   /// Placeholder shown in the search field, `nil` hides the field.
   var contentSearchPlaceholder: String? { get }
+  var contentSearchText: String { get }
   func contentSearchDidChange(text: String)
 }
+
+extension ContentSearchable {
+  var contentSearchText: String { "" }
+}
+
 
 /// Top toolbar of the content column (Catalyst fmusic style): circular back button,
 /// page title and a pill search field on the right.
@@ -256,6 +262,10 @@ final class ContentToolbarView: NSView, NSSearchFieldDelegate {
 
   /// Focuses the toolbar search field (⌘F).
   @objc
+  func displaySearchText(_ text: String) {
+    searchField.stringValue = text
+  }
+
   func focusSearchField() {
     window?.makeFirstResponder(searchField)
   }

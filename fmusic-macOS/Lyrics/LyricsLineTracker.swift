@@ -36,9 +36,7 @@ struct LyricsSnapshot {
 
 @MainActor
 final class LyricsLineTracker {
-  // Mirrors the player's lyrics view so the overlay changes lines at the same moment.
-  private static let leadTime: TimeInterval = 0.25
-
+  private var timeline: LyricTimeline?
   private var lyrics: StructuredLyrics?
   private var syllableCache = [[LyricsSyllableTiming]]()
 
@@ -48,6 +46,7 @@ final class LyricsLineTracker {
 
   func setLyrics(_ lyrics: StructuredLyrics?) {
     self.lyrics = lyrics
+    timeline = lyrics.map(LyricTimeline.init)
     guard let lyrics else {
       syllableCache = []
       return
@@ -75,17 +74,8 @@ final class LyricsLineTracker {
     }
 
     let offsetSeconds = (Double(lyrics.offset) + Double(userOffsetMs)) / 1_000
-    let searchTime = max(0, seconds + offsetSeconds + Self.leadTime)
-    var lineIndex = 0
-    for (index, line) in lyrics.line.enumerated() {
-      guard let start = line.start else { continue }
-      if Double(start) / 1_000 <= searchTime {
-        lineIndex = index
-      } else {
-        break
-      }
-    }
-
+    guard let lineIndex = timeline?.line(at: seconds, userOffsetMs: userOffsetMs),
+          lineIndex >= 0 else { return nil }
     let rawTime = seconds + offsetSeconds
     let syllables = syllableCache.object(at: lineIndex) ?? []
     let progress: [CGFloat]

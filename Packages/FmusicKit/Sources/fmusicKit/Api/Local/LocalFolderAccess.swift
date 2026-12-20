@@ -40,7 +40,7 @@ public enum LocalFolderError: LocalizedError, Sendable {
 /// opens files through symlinks in the app container and Core Data stores
 /// relative paths only.
 public final class LocalFolderAccess: @unchecked Sendable {
-  static let shared = LocalFolderAccess()
+  public static let shared = LocalFolderAccess()
 
   private let lock = NSLock()
   private var activeURLs = [String: URL]()
@@ -72,7 +72,7 @@ public final class LocalFolderAccess: @unchecked Sendable {
     )
   }
 
-  func activate(credentials: LoginCredentials) throws -> URL {
+  public func activate(credentials: LoginCredentials) throws -> URL {
     try activate(bookmark: credentials.localFolderBookmark, key: credentials.serverUrl)
   }
 
@@ -94,10 +94,9 @@ public final class LocalFolderAccess: @unchecked Sendable {
       )
     } catch {
       os_log(
-        "Folder bookmark could not be resolved: %s",
+        "Folder bookmark could not be resolved",
         log: log,
-        type: .error,
-        error.localizedDescription
+        type: .error
       )
       throw LocalFolderError.bookmarkResolutionFailed
     }
@@ -114,14 +113,14 @@ public final class LocalFolderAccess: @unchecked Sendable {
     // Keep the access active for the lifetime of the process in sandboxed builds.
 
     if isStale {
-      os_log("Folder bookmark is stale: %s", log: log, type: .info, url.path)
+      os_log("Folder bookmark is stale", log: log, type: .info)
     }
-    os_log("Folder access activated: %s", log: log, type: .info, url.path)
+    os_log("Folder access activated", log: log, type: .info)
     lock.withLock { activeURLs[key] = url }
     return url
   }
 
-  func deactivate(key: String) {
+  public func deactivate(key: String) {
     guard let url = lock.withLock({ activeURLs.removeValue(forKey: key) }) else { return }
     url.stopAccessingSecurityScopedResource()
   }

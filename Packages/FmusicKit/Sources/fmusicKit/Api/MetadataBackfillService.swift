@@ -16,6 +16,7 @@
 //  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //
 
+import CryptoKit
 import Foundation
 import os.log
 
@@ -38,25 +39,46 @@ struct LibraryMetadataOverride: Codable, Sendable {
 /// Persists online album matches outside the library index, so a later full
 /// WebDAV scan does not reset those songs to "Unknown Album".
 final class MetadataOverrideStore: @unchecked Sendable {
-  static let shared = MetadataOverrideStore()
+  private static let legacy = MetadataOverrideStore()
+  private static let registryLock = NSLock()
+  nonisolated(unsafe) private static var stores = [AccountInfo: MetadataOverrideStore]()
+
+  static func scoped(_ account: AccountInfo) -> MetadataOverrideStore {
+    registryLock.withLock {
+      if let cached = stores[account] { return cached }
+      let digest = SHA256.hash(data: Data(account.ident.utf8)).map { String(format: "%02x", $0) }.joined()
+      let value = MetadataOverrideStore(filename: "metadata-\(digest).json")
+      stores[account] = value
+      return value
+    }
+  }
+
+  // Old records lacked an account. Only reuse one already reflected in that library.
+  func confirmedOverride(for id: String, existing: Song?) -> LibraryMetadataOverride? {
+    if let value = override(for: id) { return value }
+    guard let existing, let album = existing.album?.name,
+          let old = Self.legacy.override(for: id), old.album == album,
+          old.artist == nil || old.artist == existing.artistDisplay else { return nil }
+    return old
+  }
 
   private static let missRetryInterval: TimeInterval = 7 * 24 * 60 * 60
   /// Bump to retry covers and album misses after the lookup strategy improves.
-  private static let artworkAttemptVersion = 7
+  private static let artworkAttemptVersion = 12
   private let lock = NSLock()
   private let fileURL: URL?
   private let log = OSLog(subsystem: "fmusic", category: "MetadataOverrides")
   private var entries = [String: LibraryMetadataOverride]()
   private var didLoad = false
 
-  private init() {
+  private init(filename: String = "metadata-overrides.json") {
     let support = FileManager.default.urls(
       for: .applicationSupportDirectory,
       in: .userDomainMask
     ).first
     self.fileURL = support?
       .appendingPathComponent("fmusic", isDirectory: true)
-      .appendingPathComponent("metadata-overrides.json")
+      .appendingPathComponent(filename)
   }
 
   func override(for songID: String) -> LibraryMetadataOverride? {
@@ -105,21 +127,6 @@ final class MetadataOverrideStore: @unchecked Sendable {
       return false
     }
     return true
-  }
-
-  func hasOutdatedOnlineArtwork(forAlbumID albumID: String, songIDs: [String]) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    loadIfNeeded()
-    if let value = entries["album:\(albumID)"],
-       value.artworkURL != nil,
-       (value.artworkAttempt ?? 0) < Self.artworkAttemptVersion {
-      return true
-    }
-    return songIDs.contains { songID in
-      guard let value = entries[songID] else { return false }
-      return value.artworkURL != nil && (value.artworkAttempt ?? 0) < Self.artworkAttemptVersion
-    }
   }
 
   func recordAlbumArtwork(_ url: URL?, for albumID: String) {
@@ -233,6 +240,36 @@ final class MetadataOverrideStore: @unchecked Sendable {
   }
 }
 
+/// Per-album diagnostics stay within the current task, even during simultaneous account repairs.
+@MainActor
+final class CoverAttempt {
+  enum Issue: Int, CaseIterable {
+    case empty, unconfirmed, service, download, write
+    var label: String {
+      switch self {
+      case .empty: "无候选"
+      case .unconfirmed: "候选未通过校验或无图"
+      case .service: "查询失败"
+      case .download: "下载或解码失败"
+      case .write: "保存失败"
+      }
+    }
+  }
+  @TaskLocal static var current: CoverAttempt?
+  private(set) var issue = Issue.empty
+  func record(_ value: Issue) {
+    if value.rawValue > issue.rawValue { issue = value }
+  }
+  var totals = [Issue: Int]()
+  func finish(success: Bool) {
+    if !success { totals[issue, default: 0] += 1 }
+    issue = .empty
+  }
+  var summary: String {
+    Issue.allCases.compactMap { key in totals[key].map { key.label + " " + String($0) } }.joined(separator: "，")
+  }
+}
+
 // MARK: - MetadataBackfillService
 
 /// Fills albums that file and lyric tags could not provide. Matching uses the
@@ -253,6 +290,54 @@ public final class MetadataBackfillService {
   private init() {}
 
   public var isRunning: Bool { activeTask != nil }
+
+  /// A retained library can outlive its artwork directory. Recover from downloaded
+  /// tracks without contacting a server or starting a full sync on launch.
+  @discardableResult
+  public func restoreCachedArtwork(accountInfo: AccountInfo) async -> Int {
+    let files = CacheFileManager.shared
+    do {
+      let restored = try await FmusicKit.shared.storage.async.performAndGet { companion -> (Int, Bool) in
+        let library = companion.library
+        let account = library.getAccount(info: accountInfo)
+        let repaired = FileSourceLibraryWriter.repairGroups(account: account, library: library)
+        if repaired { FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library) }
+        var count = 0
+        for song in library.getCachedSongs(for: account) {
+          try Task.checkCancellation()
+          guard let path = song.relFilePath, let album = song.album,
+                song.chosenCover == nil, album.chosenCover == nil,
+                let url = files.getAbsolutefmusicPath(relFilePath: path) else { continue }
+          if let image = song.artwork?.imagePath, FileManager.default.fileExists(atPath: image) { continue }
+          let original = url.resolvingSymlinksInPath()
+          let embedded = FlacTagReader.read(url: original)?.picture ?? MP3TagReader.read(url: original)?.picture
+          var cover = embedded.flatMap { ArtworkImageEncoder.isDecodable($0) ? ArtworkImageEncoder.compressedData(from: $0) : nil }
+          if cover == nil, song.id.hasPrefix("local_song_") {
+            cover = LocalLibraryIndexer.sidecarArtwork(for: original)
+              ?? LocalLibraryIndexer.folderArtwork(in: original.deletingLastPathComponent())
+          }
+          if let cover, FileSourceLibraryWriter.writeTrackCover(cover, song: song, account: account, library: library, files: files) {
+            if album.artwork?.imagePath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
+              album.artwork = song.artwork
+            }
+            count += 1
+          } else if let image = album.artwork?.imagePath, FileManager.default.fileExists(atPath: image) {
+            song.artwork = album.artwork
+            count += 1
+          }
+        }
+        return (count, repaired)
+      }
+      if restored.0 > 0 || restored.1 {
+        ArtworkImageLoader.clearCache()
+        NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
+      }
+      return restored.0
+    } catch {
+      os_log("Cached artwork recovery failed", log: log, type: .error)
+      return 0
+    }
+  }
 
   @discardableResult
   public func backfill(
@@ -299,28 +384,43 @@ public final class MetadataBackfillService {
     let storage = fmusic.storage
     let library = storage.main.library
     let account = library.getAccount(info: accountInfo)
-    let unknownAlbumName = "Unknown Album"
     let songs: [Song]
     if let album {
       songs = album.songs.compactMap(\.asSong)
     } else {
       songs = library.getAlbums(for: account)
-        .filter { $0.managedObject.name == unknownAlbumName }
+        .filter { LibraryHealth.unknown($0.managedObject.name, artist: false) }
         .flatMap(\.songs)
         .compactMap(\.asSong)
     }
 
     var matched = 0
     var attempted = 0
-    for song in songs.prefix(limit) {
-      if Task.isCancelled { break }
-      guard song.album?.managedObject.name == unknownAlbumName else { continue }
+    var directCovers = 0
+    for song in songs {
+      if Task.isCancelled || attempted >= limit { break }
+      guard !song.managedObject.isDeleted, !song.hasManualMetadata,
+            song.album.map({ LibraryHealth.unknown($0.managedObject.name, artist: false) }) == true else { continue }
       let songID = song.id
-      if MetadataOverrideStore.shared.override(for: songID) != nil { continue }
-      if MetadataOverrideStore.shared.hasFreshMiss(for: songID) { continue }
+      if let cached = MetadataOverrideStore.scoped(accountInfo).override(for: songID),
+         let title = cached.album, !LibraryHealth.unknown(title, artist: false),
+         applyFields(album: title, artist: cached.artist ?? "", to: song, account: account,
+                     library: library, replaceDirtyArtist: true) != nil {
+        matched += 1
+        continue
+      }
+      if MetadataOverrideStore.scoped(accountInfo).hasFreshMiss(for: songID) { continue }
 
       attempted += 1
-      guard let match = await OnlineLyricsService.shared.matchMetadata(for: song),
+      do { try await PlaybackBandwidth.yieldForPlayback() } catch { break }
+      guard !song.managedObject.isDeleted, !song.hasManualMetadata else { continue }
+      let attempt = CoverAttempt()
+      let result = await CoverAttempt.$current.withValue(attempt) {
+        await OnlineLyricsService.shared.matchMetadata(for: song)
+      }
+      guard !Task.isCancelled, !song.managedObject.isDeleted, song.id == songID,
+            !song.hasManualMetadata, song.album.map({ LibraryHealth.unknown($0.managedObject.name, artist: false) }) == true else { continue }
+      guard let match = result,
             let resolvedArtist = apply(
               match,
               to: song,
@@ -329,10 +429,10 @@ public final class MetadataBackfillService {
               replaceDirtyArtist: true
             )
       else {
-        MetadataOverrideStore.shared.recordMiss(for: songID)
+        if attempt.issue != .service { MetadataOverrideStore.scoped(accountInfo).recordMiss(for: songID) }
         continue
       }
-      MetadataOverrideStore.shared.recordMatch(
+      MetadataOverrideStore.scoped(accountInfo).recordMatch(
         album: match.album,
         artist: resolvedArtist,
         source: match.source.rawValue,
@@ -340,39 +440,35 @@ public final class MetadataBackfillService {
         for: songID
       )
       matched += 1
-      os_log(
-        "Matched album %{public}@ for %{public}@ (%d)",
-        log: log,
-        type: .info,
-        match.album,
-        song.title,
-        match.score
-      )
+      if let release = song.album, release.artwork?.imagePath == nil, song.chosenCover == nil {
+        for url in match.artworkURLs {
+          if await applyArtwork(url, to: release, account: account, accountInfo: accountInfo,
+                                library: library, onlyIfMissing: true) {
+            MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(url, for: release.id)
+            directCovers += 1
+            break
+          }
+        }
+      }
     }
 
-    if matched > 0 {
-      FileSourceLibraryWriter.mergeAlbumsByName(account: account, library: library)
+    let artworkAdded = await CoverAttempt.$current.withValue(CoverAttempt()) {
+      await fillMissingArtwork(accountInfo: accountInfo, account: account, library: library, limit: limit)
     }
 
-    let artworkAdded = await fillMissingArtwork(
-      accountInfo: accountInfo,
-      account: account,
-      library: library,
-      limit: limit
-    )
+    if matched > 0 || artworkAdded > 0 {
+      if directCovers + artworkAdded > 0 { ArtworkImageLoader.clearCache() }
+      FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library)
+      library.saveContext()
+      NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
+    }
 
     let lyricsAdded = await fillMissingLyrics(
       account: account,
       library: library,
       limit: min(limit, 40)
     )
-
-    if attempted > 0 || artworkAdded > 0 || lyricsAdded > 0 {
-      if artworkAdded > 0 {
-        ArtworkImageLoader.clearCache()
-      }
-      FileSourceLibraryWriter.mergeAlbumsByName(account: account, library: library)
-      FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library)
+    if lyricsAdded > 0 {
       library.saveContext()
       NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
     }
@@ -382,7 +478,7 @@ public final class MetadataBackfillService {
       type: .info,
       matched,
       attempted,
-      artworkAdded,
+      artworkAdded + directCovers,
       lyricsAdded
     )
     return BackfillResult(matched: matched, attempted: attempted)
@@ -400,21 +496,33 @@ public final class MetadataBackfillService {
     guard limit > 0 else { return 0 }
     var matched = 0
     var attempted = 0
-    let candidates = library.getSongs(for: account)
-      .filter { OnlineLyricsService.shared.canMatchLyrics(for: $0) }
-      .sorted { ($0.lyricsRelFilePath == nil) && ($1.lyricsRelFilePath != nil) }
-    for song in candidates {
-      if attempted >= limit || Task.isCancelled { break }
-      attempted += 1
-      if await OnlineLyricsService.shared.matchLyrics(for: song) {
-        matched += 1
+    // Missing lyrics first. Fetch only IDs off the UI thread and stop probing files at the budget.
+    let storage = FmusicKit.shared.storage
+    let owner = account.managedObject.objectID
+    for missing in [true, false] {
+      guard attempted < limit, !Task.isCancelled else { break }
+      guard let ids = try? await storage.async.performAndGet(body: { db in
+        try db.library.lyricCandidateIDs(for: db.library.getAccount(managedObjectId: owner), missing: missing)
+      }) else { break }
+      for (index, id) in ids.enumerated() {
+        if attempted >= limit || Task.isCancelled { break }
+        if index.isMultiple(of: 16) { await Task.yield() }
+        guard !account.managedObject.isDeleted,
+              let object = try? storage.main.context.existingObject(with: id) as? SongMO,
+              !object.isDeleted, object.account == account.managedObject else { continue }
+        let song = Song(managedObject: object)
+        guard OnlineLyricsService.shared.canMatchLyrics(for: song) else { continue }
+        do { try await PlaybackBandwidth.yieldForPlayback() } catch { return matched }
+        guard !object.isDeleted, !account.managedObject.isDeleted else { continue }
+        attempted += 1
+        if await OnlineLyricsService.shared.matchLyrics(for: song) { matched += 1 }
       }
     }
     return matched
   }
 
   /// Force-rematches online metadata (album, artist, cover, and missing lyrics)
-  /// for a single song and merges its album with any existing album of the same name.
+  /// for a single song using the same release identity as a file scan.
   @discardableResult
   public func rematchMetadata(for song: Song, accountInfo: AccountInfo) async -> Bool {
     let fmusic = FmusicKit.shared
@@ -438,7 +546,7 @@ public final class MetadataBackfillService {
         replaceDirtyArtist: true,
         forceReplaceArtist: true
       ) {
-      MetadataOverrideStore.shared.recordMatch(
+      MetadataOverrideStore.scoped(accountInfo).recordMatch(
         album: match.album,
         artist: resolvedArtist,
         source: match.source.rawValue,
@@ -456,13 +564,13 @@ public final class MetadataBackfillService {
             library: library,
             overwriteArtistArtwork: true
           ) {
-            MetadataOverrideStore.shared.recordAlbumArtwork(artworkURL, for: targetAlbum.id)
-            MetadataOverrideStore.shared.recordArtwork(artworkURL, for: song.id)
+            MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(artworkURL, for: targetAlbum.id)
+            MetadataOverrideStore.scoped(accountInfo).recordArtwork(artworkURL, for: song.id)
             break
           }
         }
       }
-    } else if let album = song.album, album.managedObject.name != "Unknown Album" {
+    } else if let album = song.album, !LibraryHealth.unknown(album.managedObject.name, artist: false) {
       let artworkURLs = await OnlineLyricsService.shared.matchArtworkURLs(
         for: song,
         expectedAlbum: album.managedObject.name
@@ -476,8 +584,8 @@ public final class MetadataBackfillService {
           library: library,
           overwriteArtistArtwork: true
         ) {
-          MetadataOverrideStore.shared.recordAlbumArtwork(artworkURL, for: album.id)
-          MetadataOverrideStore.shared.recordArtwork(artworkURL, for: song.id)
+          MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(artworkURL, for: album.id)
+          MetadataOverrideStore.scoped(accountInfo).recordArtwork(artworkURL, for: song.id)
           changed = true
           break
         }
@@ -492,7 +600,6 @@ public final class MetadataBackfillService {
 
     if changed {
       ArtworkImageLoader.clearCache()
-      FileSourceLibraryWriter.mergeAlbumsByName(account: account, library: library)
       FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library)
       library.saveContext()
       NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
@@ -506,7 +613,8 @@ public final class MetadataBackfillService {
   @discardableResult
   public func rematchArtwork(for album: Album, accountInfo: AccountInfo) async -> Bool {
     let fmusic = FmusicKit.shared
-    if album.managedObject.name == "Unknown Album" {
+    guard !album.managedObject.isDeleted, album.chosenCover == nil else { return false }
+    if LibraryHealth.unknown(album.managedObject.name, artist: false) {
       var anyMatched = false
       for song in Array(album.songs.compactMap(\.asSong).prefix(20)) {
         if await rematchMetadata(for: song, accountInfo: accountInfo) {
@@ -539,8 +647,8 @@ public final class MetadataBackfillService {
             library: library,
             overwriteArtistArtwork: true
           ) {
-            MetadataOverrideStore.shared.recordAlbumArtwork(artworkURL, for: album.id)
-            MetadataOverrideStore.shared.recordArtwork(artworkURL, for: candidateSong.id)
+            MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(artworkURL, for: album.id)
+            MetadataOverrideStore.scoped(accountInfo).recordArtwork(artworkURL, for: candidateSong.id)
             ArtworkImageLoader.clearCache()
             FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library)
             library.saveContext()
@@ -561,7 +669,7 @@ public final class MetadataBackfillService {
          library: library,
          overwriteArtistArtwork: true
        ) {
-      MetadataOverrideStore.shared.recordAlbumArtwork(nil, for: album.id)
+      MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(nil, for: album.id)
       ArtworkImageLoader.clearCache()
       FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library)
       library.saveContext()
@@ -575,88 +683,106 @@ public final class MetadataBackfillService {
   /// artwork. For non-standard covers, tries online metadata matching for a
   /// standard square cover first, and falls back to center-cropping / scaling
   /// the existing local cover so every album tile stays visually uniform.
+  public func repairCovers(for info: AccountInfo) async -> (local: Int, online: Int, details: String) {
+    let local = await restoreCachedArtwork(accountInfo: info)
+    let kit = FmusicKit.shared
+    guard kit.settings.user.isOnlineMode, kit.networkMonitor.isConnectedToNetwork else { return (local, 0, "当前离线，未查询网络来源。") }
+    let library = kit.storage.main.library
+    let report = CoverAttempt()
+    let count = await CoverAttempt.$current.withValue(report) {
+      await fillMissingArtwork(accountInfo: info, account: library.getAccount(info: info),
+                               library: library, limit: .max, repairOnly: true)
+    }
+    if count > 0 {
+      library.saveContext()
+      ArtworkImageLoader.clearCache()
+      NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
+    }
+    return (local, count, report.summary)
+  }
+
   private func fillMissingArtwork(
     accountInfo: AccountInfo,
     account: Account,
     library: LibraryStorage,
-    limit: Int
+    limit: Int, repairOnly: Bool = false
   ) async
     -> Int {
     var added = 0
     var attempted = 0
     for album in library.getAlbums(for: account) {
       if attempted >= limit || Task.isCancelled { break }
-      guard album.managedObject.name != "Unknown Album" else { continue }
+      guard !album.managedObject.isDeleted, album.chosenCover == nil else { continue }
+      if LibraryHealth.unknown(album.managedObject.name, artist: false), album.songs.count != 1 { continue }
       let songs = album.songs.compactMap(\.asSong)
       guard let song = songs.first else { continue }
-      let needsUpgrade = MetadataOverrideStore.shared.hasOutdatedOnlineArtwork(
-        forAlbumID: album.id,
-        songIDs: songs.map(\.id)
-      )
-      let existingPath = album.artwork?.imagePath
-      if existingPath != nil, let albumArtwork = album.artwork {
-        for s in songs where s.artwork?.imagePath == nil {
-          s.artwork = albumArtwork
-        }
+      let existingPath = album.artwork?.imagePath.flatMap {
+        FileManager.default.fileExists(atPath: $0) ? $0 : nil
       }
-      let hasNonStandardCover = existingPath.map { !Self.hasStandardSquareCover(atPath: $0) }
-        ?? false
-      guard existingPath == nil || needsUpgrade || hasNonStandardCover else { continue }
-
-      let shouldAttempt = needsUpgrade
-        || MetadataOverrideStore.shared.shouldAttemptAlbumArtwork(for: album.id)
-        || songs.contains { MetadataOverrideStore.shared.shouldAttemptArtwork(for: $0.id) }
+      if let existingPath, ArtworkImageEncoder.pixelSize(atPath: existingPath) != nil, let albumArtwork = album.artwork {
+        for s in songs where s.artwork?.managedObject != albumArtwork.managedObject &&
+          s.artwork?.imagePath.map({ FileManager.default.fileExists(atPath: $0) }) != true {
+          s.artwork = albumArtwork
+          added += 1
+        }
+        // A non-square embedded or folder cover is still valid.
+        continue
+      }
+      let shouldAttempt = repairOnly
+        || MetadataOverrideStore.scoped(accountInfo).shouldAttemptAlbumArtwork(for: album.id)
+        || songs.contains { MetadataOverrideStore.scoped(accountInfo).shouldAttemptArtwork(for: $0.id) }
       guard shouldAttempt else { continue }
       attempted += 1
 
       var matchedURL: URL?
       var matchedSong = song
-      for candidateSong in songs.prefix(3) {
-        let artworkURLs = await OnlineLyricsService.shared.matchArtworkURLs(
-          for: candidateSong,
-          expectedAlbum: album.managedObject.name
-        )
-        for artworkURL in artworkURLs {
-          if await applyArtwork(
-            artworkURL,
-            to: album,
-            account: account,
-            accountInfo: accountInfo,
-            library: library,
-            requireStandardSize: hasNonStandardCover
-          ) {
-            matchedURL = artworkURL
-            matchedSong = candidateSong
-            break
+      let candidates = songs.filter { $0.chosenCover == nil }.prefix(3)
+      guard !candidates.isEmpty else { continue }
+      var tried = Set<URL>()
+      for source in ReleaseLookup.order {
+        for candidateSong in candidates {
+          if Task.isCancelled || matchedURL != nil { break }
+          do { try await PlaybackBandwidth.yieldForPlayback() } catch { break }
+          guard !album.managedObject.isDeleted, !candidateSong.managedObject.isDeleted,
+                candidateSong.album?.objectID == album.objectID, album.chosenCover == nil else { continue }
+          let artworkURLs = await OnlineLyricsService.shared.matchArtworkURLs(
+            for: candidateSong,
+            expectedAlbum: album.managedObject.name, onlySource: source
+          )
+          for artworkURL in artworkURLs where tried.insert(artworkURL).inserted {
+            guard !Task.isCancelled, !candidateSong.managedObject.isDeleted,
+                  candidateSong.album?.objectID == album.objectID else { break }
+            if await applyArtwork(
+              artworkURL,
+              to: album,
+              account: account,
+              accountInfo: accountInfo,
+              library: library,
+              onlyIfMissing: true
+            ) {
+              matchedURL = artworkURL
+              matchedSong = candidateSong
+              break
+            }
           }
         }
         if matchedURL != nil { break }
       }
 
+      if Task.isCancelled { break }
+      let transient = (CoverAttempt.current?.issue.rawValue ?? 0) >= CoverAttempt.Issue.service.rawValue
+      CoverAttempt.current?.finish(success: matchedURL != nil)
+      // A service outage or disk error must not suppress a future sync for seven days.
+      if transient && matchedURL == nil { continue }
       if let matchedURL {
-        MetadataOverrideStore.shared.recordAlbumArtwork(matchedURL, for: album.id)
-        MetadataOverrideStore.shared.recordArtwork(matchedURL, for: matchedSong.id)
+        MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(matchedURL, for: album.id)
+        MetadataOverrideStore.scoped(accountInfo).recordArtwork(matchedURL, for: matchedSong.id)
         added += 1
         continue
       }
 
-      if hasNonStandardCover,
-         let existingPath,
-         normalizeExistingArtwork(
-           atPath: existingPath,
-           for: album,
-           account: account,
-           accountInfo: accountInfo,
-           library: library
-         ) {
-        MetadataOverrideStore.shared.recordAlbumArtwork(nil, for: album.id)
-        MetadataOverrideStore.shared.recordArtwork(nil, for: song.id)
-        added += 1
-        continue
-      }
-
-      MetadataOverrideStore.shared.recordAlbumArtwork(nil, for: album.id)
-      MetadataOverrideStore.shared.recordArtwork(nil, for: song.id)
+      MetadataOverrideStore.scoped(accountInfo).recordAlbumArtwork(nil, for: album.id)
+      MetadataOverrideStore.scoped(accountInfo).recordArtwork(nil, for: song.id)
     }
     return added
   }
@@ -668,20 +794,31 @@ public final class MetadataBackfillService {
     accountInfo: AccountInfo,
     library: LibraryStorage,
     overwriteArtistArtwork: Bool = false,
-    requireStandardSize: Bool = false
+    onlyIfMissing: Bool = false
   ) async
     -> Bool {
-    guard let data = await Self.downloadArtwork(url) else { return false }
+    guard !album.managedObject.isDeleted, album.chosenCover == nil else { return false }
+    let originalID = album.id
+    let originalName = album.name
+    guard let data = await Self.downloadArtwork(url) else {
+      CoverAttempt.current?.record(.download)
+      return false
+    }
+    guard !Task.isCancelled, !album.managedObject.isDeleted,
+          album.id == originalID, album.name == originalName, album.chosenCover == nil,
+          FmusicKit.shared.storage.settings.accounts.allAccounts.contains(accountInfo),
+          !account.managedObject.isDeleted, album.managedObject.account == account.managedObject
+    else { return false }
     let size = ArtworkImageEncoder.pixelSize(from: data)
     let isStandard = size.map(ArtworkImageEncoder.isStandardSquareCover) ?? false
-    if requireStandardSize, !isStandard {
+    if onlyIfMissing, let path = album.artwork?.imagePath, ArtworkImageEncoder.pixelSize(atPath: path) != nil {
       return false
     }
     let encoded = isStandard
       ? Self.resizedArtwork(data)
       : ArtworkImageEncoder.normalizedSquareData(from: data)
-    guard let encoded else { return false }
-    return storeArtworkData(
+    guard let encoded else { CoverAttempt.current?.record(.download); return false }
+    let stored = storeArtworkData(
       encoded,
       to: album,
       account: account,
@@ -689,6 +826,8 @@ public final class MetadataBackfillService {
       library: library,
       overwriteArtistArtwork: overwriteArtistArtwork
     )
+    if !stored { CoverAttempt.current?.record(.write) }
+    return stored
   }
 
   private func normalizeExistingArtwork(
@@ -719,24 +858,25 @@ public final class MetadataBackfillService {
     account: Account,
     accountInfo: AccountInfo,
     library: LibraryStorage,
-    overwriteArtistArtwork: Bool = false
+    overwriteArtistArtwork: Bool = false, files: CacheFileManager = .shared
   )
     -> Bool {
+    guard !album.managedObject.isDeleted, album.chosenCover == nil else { return false }
     let remoteInfo = ArtworkRemoteInfo(id: album.id, type: "album")
     let artwork = library.getArtwork(for: account, remoteInfo: remoteInfo)
       ?? library.createArtwork(account: account)
     artwork.remoteInfo = remoteInfo
-    guard let relFilePath = CacheFileManager.shared.createRelPath(
+    guard let relFilePath = files.createRelPath(
       for: remoteInfo,
       account: accountInfo
     ),
-      let absoluteFilePath = CacheFileManager.shared
+      let absoluteFilePath = files
       .getAbsolutefmusicPath(relFilePath: relFilePath)
     else { return false }
-    CacheFileManager.shared
+    files
       .createDirectoryIfNeeded(at: absoluteFilePath.deletingLastPathComponent())
     do {
-      try CacheFileManager.shared.writeDataExcludedFromBackup(
+      try files.writeDataExcludedFromBackup(
         data: encoded,
         to: absoluteFilePath,
         accountInfo: accountInfo
@@ -750,7 +890,7 @@ public final class MetadataBackfillService {
     if overwriteArtistArtwork || album.artist?.artwork?.imagePath == nil {
       album.artist?.artwork = artwork
     }
-    album.songs.forEach { $0.artwork = artwork }
+    for track in album.songs where track.chosenCover == nil && track.artwork?.remoteInfo.type != "trackCover" { track.artwork = artwork }
     return true
   }
 
@@ -766,7 +906,9 @@ public final class MetadataBackfillService {
     return !left.isEmpty && left.compare(right, options: .caseInsensitive) == .orderedSame
   }
 
-  private static func downloadArtwork(_ url: URL) async -> Data? {
+  private static let artworkRequests = ArtworkRequests<URL, Data>()
+
+  public static func downloadArtwork(_ url: URL) async -> Data? {
     guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
       return nil
     }
@@ -775,6 +917,13 @@ public final class MetadataBackfillService {
       components.scheme = "https"
       secureURL = components.url ?? url
     }
+    let target = secureURL
+    return await artworkRequests.value(for: target) {
+      await fetchArtwork(target)
+    }
+  }
+
+  private static func fetchArtwork(_ secureURL: URL) async -> Data? {
     var request = URLRequest(url: secureURL)
     request.timeoutInterval = 12
     request.setValue("image/*", forHTTPHeaderField: "Accept")
@@ -804,8 +953,49 @@ public final class MetadataBackfillService {
     return URLSession(configuration: configuration)
   }()
 
+  public func editTrack(_ song: Song, fields: TrackFields?) throws {
+    guard !song.managedObject.isDeleted, let account = song.account else { throw CocoaError(.fileNoSuchFile) }
+    let info = account.info
+    let original = LibraryPreferences.edit(info, song.id)?.original
+      ?? TrackFields(title: song.title, artist: song.artistDisplay ?? "Unknown Artist",
+                     album: song.album?.name ?? "Unknown Album", year: song.year)
+    let value = fields ?? original
+    let library = FmusicKit.shared.storage.main.library
+    guard !value.title.isEmpty, !value.artist.isEmpty, !value.album.isEmpty,
+          (0...9999).contains(value.year),
+          applyFields(album: value.album, artist: value.artist, to: song, account: account,
+                      library: library, forceReplaceArtist: true) != nil,
+          let album = song.album else { throw CocoaError(.validationMissingMandatoryProperty) }
+    song.title = value.title
+    song.year = value.year
+    let key = LibraryPreferences.key(info, "edit", song.id)
+    let encoded: Data?
+    if fields != nil {
+      let edit = TrackEdit(original: original, fields: value, albumID: album.id, albumArtist: album.artist?.name)
+      encoded = try JSONEncoder().encode(edit)
+    } else {
+      encoded = nil
+    }
+    FileSourceLibraryWriter.updateDenormalizedValues(account: account, library: library)
+    try FmusicKit.shared.storage.main.context.save()
+    UserDefaults.standard.set(encoded, forKey: key)
+    NotificationCenter.default.post(name: .librarySongsSynced, object: nil)
+  }
+
   private func apply(
     _ match: OnlineMetadataMatch,
+    to song: Song, account: Account, library: LibraryStorage,
+    replaceDirtyArtist: Bool = false, forceReplaceArtist: Bool = false
+  ) -> String? {
+    guard !Task.isCancelled, !song.managedObject.isDeleted, !song.hasManualMetadata,
+          song.account?.info == account.info,
+          FmusicKit.shared.storage.settings.accounts.allAccounts.contains(account.info) else { return nil }
+    return applyFields(album: match.album, artist: match.artist, to: song, account: account,
+                       library: library, replaceDirtyArtist: replaceDirtyArtist, forceReplaceArtist: forceReplaceArtist)
+  }
+
+  func applyFields(
+    album: String, artist: String,
     to song: Song,
     account: Account,
     library: LibraryStorage,
@@ -814,14 +1004,15 @@ public final class MetadataBackfillService {
   )
     -> String? {
     guard let scope = Self.idScope(for: song) else { return nil }
-    let albumName = match.album.trimmingCharacters(in: .whitespacesAndNewlines)
+    let albumName = album.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !albumName.isEmpty else { return nil }
 
     let oldAlbum = song.album
     let oldArtist = song.artist
+    let formerPerformers = song.performers
 
     var resolvedArtistName: String?
-    let currentArtistName = oldArtist?.managedObject.name?
+    let currentArtistName = song.artistDisplay?
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let isDirtyArtist = currentArtistName.isEmpty
       || currentArtistName == "Unknown Artist"
@@ -829,34 +1020,35 @@ public final class MetadataBackfillService {
       || currentArtistName.contains("[")
       || currentArtistName.contains("(")
       || currentArtistName.contains("【")
-    let candidateArtist = match.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+    let candidateArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
     if !candidateArtist.isEmpty, (forceReplaceArtist || (replaceDirtyArtist && isDirtyArtist)) {
-      let artistKey = candidateArtist.lowercased()
-      let artistID = FileSourceLibraryWriter.stableID(
-        prefix: "\(scope)_artist_",
-        value: artistKey
-      )
-      let artist = library.getArtists(for: account)
-        .first { $0.id == artistID || $0.name.caseInsensitiveCompare(candidateArtist) == .orderedSame }
-        ?? {
-          let created = library.createArtist(account: account)
-          created.id = artistID
-          created.name = candidateArtist
-          created.remoteStatus = .available
-          return created
-        }()
-      song.artist = artist
-      resolvedArtistName = artist.name
+      let known = library.getArtists(for: account)
+      let credits = ArtistCredits(candidateArtist)
+      credits.assign(to: song) { name in
+        if let existing = known.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+          return existing
+        }
+        let created = library.createArtist(account: account)
+        created.id = FileSourceLibraryWriter.stableID(prefix: "\(scope)_artist_", value: name.lowercased())
+        created.name = name
+        created.remoteStatus = .available
+        return created
+      }
+      resolvedArtistName = credits.display
     }
 
+    // Keep a tagged compilation together when correcting a guest performer's metadata.
+    let sameTitle = oldAlbum?.managedObject.name?.caseInsensitiveCompare(albumName) == .orderedSame
+    let compilationArtist = sameTitle && oldAlbum?.artist?.objectID != oldArtist?.objectID
+      ? oldAlbum?.artist : nil
     let albumKey = FileSourceLibraryWriter.albumKey(
       albumName: albumName,
-      fallbackDirectoryPath: ""
+      artist: song.artistDisplay ?? candidateArtist, albumArtist: compilationArtist?.name,
+      directory: ((song.url ?? "") as NSString).deletingLastPathComponent
     )
-    let albumID = FileSourceLibraryWriter.stableID(
-      prefix: "\(scope)_album_",
-      value: albumKey
-    )
+    let albumID = sameTitle && oldArtist?.objectID == song.artist?.objectID
+      ? oldAlbum?.id ?? FileSourceLibraryWriter.albumID(scope: scope, key: albumKey)
+      : FileSourceLibraryWriter.albumID(scope: scope, key: albumKey)
     let album: Album
     if let existing = library.getAlbum(
       for: account,
@@ -873,33 +1065,41 @@ public final class MetadataBackfillService {
       album = created
     }
     if album.artist == nil || album.artist?.managedObject.name == "Unknown Artist" {
-      album.artist = song.artist
+      album.artist = compilationArtist ?? song.artist
+    }
+    if album.artwork == nil, let oldAlbum, LibraryHealth.unknown(oldAlbum.managedObject.name, artist: false),
+       oldAlbum.id == FileSourceLibraryWriter.isolatedID(scope, song.id) {
+      album.artwork = song.artwork ?? oldAlbum.artwork
     }
     song.album = album
-    if let albumArtwork = album.artwork, albumArtwork.imagePath != nil {
+    if song.artwork?.remoteInfo.type == "trackCover" {
+      if album.artwork == nil { album.artwork = song.artwork }
+    } else if let albumArtwork = album.artwork, albumArtwork.relFilePath != nil {
       song.artwork = albumArtwork
-    } else if oldAlbum?.managedObject.name == "Unknown Album" {
+    } else if let oldAlbum, LibraryHealth.unknown(oldAlbum.managedObject.name, artist: false) {
       song.artwork = nil
     }
 
     if let oldAlbum, oldAlbum.managedObject.objectID != album.managedObject.objectID {
-      if oldAlbum.managedObject.name == "Unknown Album" {
+      if LibraryHealth.unknown(oldAlbum.managedObject.name, artist: false) {
         oldAlbum.artwork = nil
       }
       if oldAlbum.songs.isEmpty {
         library.deleteAlbum(album: oldAlbum)
       }
     }
-    if let oldArtist,
-       oldArtist.managedObject.objectID != song.artist?.managedObject.objectID,
-       oldArtist.albums.isEmpty && oldArtist.songs.isEmpty {
-      library.deleteArtist(artist: oldArtist)
+    for former in formerPerformers where !former.isFavorite &&
+      former.managedObject.creditedSongs?.isEmpty != false &&
+      former.managedObject.songs?.count ?? 0 == 0 &&
+      former.managedObject.albums?.count ?? 0 == 0 {
+      library.deleteArtist(artist: former)
     }
 
-    return resolvedArtistName ?? song.artist?.name
+    return resolvedArtistName ?? song.artistDisplay
   }
 
   private static func idScope(for song: Song) -> String? {
+    if song.id.hasPrefix("opened") { return "opened" }
     if let album = song.album {
       if album.id.hasPrefix("webdav_album_") { return "webdav" }
       if album.id.hasPrefix("local_album_") { return "local" }
