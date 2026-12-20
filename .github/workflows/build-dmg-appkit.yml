@@ -42,7 +42,7 @@ jobs:
             -scheme fmusic-macOS \
             -configuration Release \
             -destination 'platform=macOS' \
-            -disableAutomaticPackageResolution -skipPackageUpdates -derivedDataPath build \
+            -derivedDataPath build \
             CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
             ONLY_ACTIVE_ARCH=NO ARCHS="arm64 x86_64" \
             build
