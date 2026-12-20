@@ -3,10 +3,11 @@ name: Build AppKit DMG
 on:
   push:
     branches: [main, refactor/native-appkit-multiplatform]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: appkit-dmg-${{ github.ref }}
@@ -60,6 +61,14 @@ jobs:
         run: |
           number=$(plutil -extract CFBundleVersion raw fmusic-macOS/Info.plist)
           bash BuildTools/verify-dmg.sh dist/*-universal-test.dmg "$number"
+
+      - name: Publish GitHub Release for version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*-universal-test.dmg dist/*-universal-test.dmg.sha256 \
+            --title "fmusic $GITHUB_REF_NAME" --generate-notes
 
       - name: Upload DMG
         uses: actions/upload-artifact@v4
