@@ -32,7 +32,7 @@ jobs:
           python3 BuildTools/release-source.py "$RUNNER_TEMP/fmusic-source"
           (cd "$RUNNER_TEMP/fmusic-source" && shasum -a 256 -c SOURCE.sha256 > /dev/null)
       - name: Test shared core
-        run: swift test --package-path Packages/FmusicKit --disable-automatic-resolution
+        run: swift test --package-path Packages/FmusicKit
 
       - name: Build AppKit (Release)
         run: |
